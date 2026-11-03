@@ -1,0 +1,466 @@
+#!/usr/bin/env python3
+"""overmind-scan — survey monitored roots for git + LLM-task status.
+
+Walks each configured root, finds git repositories, and for every repo
+reports git health (branch, uncommitted changes, ahead/behind, last commit,
+idle time) and LLM activity resolved from Claude Code's session store
+(~/.claude/projects/<mangled-realpath>/*.jsonl).
+
+Output is a JSON document on stdout (the data source for overmind.el and any
+future web dashboard). Use --text for a quick human-readable table.
+
+No third-party dependencies.
+"""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+# Generic fallback only. Put your real roots in ~/.config/overmind/roots.txt
+# (one path per line) so personal paths never live in the source.
+DEFAULT_ROOTS = [
+    "~/dev",
+]
+
+CONFIG_FILE = os.path.expanduser("~/.config/overmind/roots.txt")
+STATE_FILE = os.path.expanduser("~/.config/overmind/state.json")
+CLAUDE_PROJECTS = os.path.expanduser("~/.claude/projects")
+
+VALID_STATUS = ("active", "done", "archived")
+
+WARM_DAYS = 7      # fresh   : idle < WARM_DAYS
+STALE_DAYS = 30    # warm    : WARM_DAYS <= idle < STALE_DAYS; stale : >=
+
+
+def load_roots(cli_roots):
+    """Resolve the list of roots to scan: config file or defaults, plus CLI."""
+    roots = []
+    if os.path.exists(CONFIG_FILE):
+        with open(CONFIG_FILE) as fh:
+            for line in fh:
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    roots.append(line)
+    if not roots:
+        roots = list(DEFAULT_ROOTS)
+    roots.extend(cli_roots or [])
+    # Expand ~ and dedupe while preserving order.
+    seen, out = set(), []
+    for r in roots:
+        p = os.path.expanduser(r)
+        if p not in seen:
+            seen.add(p)
+            out.append(p)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Status state (completed / archived)
+# ---------------------------------------------------------------------------
+
+def load_state():
+    """Return the status map {realpath: {status, note, since}}."""
+    if os.path.exists(STATE_FILE):
+        try:
+            with open(STATE_FILE) as fh:
+                data = json.load(fh)
+            if isinstance(data, dict):
+                return data
+        except (OSError, json.JSONDecodeError):
+            pass
+    return {}
+
+
+def save_state(state):
+    os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
+    with open(STATE_FILE, "w") as fh:
+        json.dump(state, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+
+
+def set_status(path, status, note):
+    """Mark a project's status. status 'active' clears any stored entry."""
+    if status not in VALID_STATUS:
+        raise SystemExit("status must be one of: " + ", ".join(VALID_STATUS))
+    key = os.path.realpath(os.path.expanduser(path))
+    state = load_state()
+    if status == "active":
+        removed = state.pop(key, None)
+        save_state(state)
+        return f"{key}: reactivated" + (" (was " + removed["status"] + ")" if removed else "")
+    state[key] = {"status": status, "note": note or "", "since": int(time.time())}
+    save_state(state)
+    return f"{key}: {status}" + (f" — {note}" if note else "")
+
+
+# ---------------------------------------------------------------------------
+# Git helpers
+# ---------------------------------------------------------------------------
+
+def git(repo, *args):
+    """Run a git command in repo, returning stripped stdout or '' on failure."""
+    try:
+        out = subprocess.run(
+            ["git", "-C", repo, *args],
+            capture_output=True, text=True, timeout=15,
+        )
+        if out.returncode != 0:
+            return ""
+        return out.stdout.strip()
+    except (subprocess.SubprocessError, OSError):
+        return ""
+
+
+def find_repos(root, max_depth):
+    """Yield git-repo paths under root up to max_depth, not descending into repos."""
+    root = root.rstrip("/")
+    if not os.path.isdir(root):
+        return
+    base_depth = root.count(os.sep)
+    # followlinks=True so symlinked project dirs (e.g. ~/dev/big-repo -> /mnt/data/...)
+    # are scanned; the depth cap and repo-pruning keep recursion bounded. The
+    # visited-realpath guard stops symlink cycles and double-scans.
+    seen = set()
+    for dirpath, dirnames, _files in os.walk(root, followlinks=True):
+        real = os.path.realpath(dirpath)
+        if real in seen:
+            dirnames[:] = []
+            continue
+        seen.add(real)
+        depth = dirpath.count(os.sep) - base_depth
+        if os.path.isdir(os.path.join(dirpath, ".git")):
+            yield dirpath
+            dirnames[:] = []          # don't descend into a repo
+            continue
+        if depth >= max_depth:
+            dirnames[:] = []          # depth limit
+        # skip hidden dirs
+        dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+
+
+def git_status(repo):
+    """Collect git health for a repo."""
+    branch = git(repo, "rev-parse", "--abbrev-ref", "HEAD") or "?"
+
+    porcelain = git(repo, "status", "--porcelain")
+    dirty = untracked = 0
+    for line in porcelain.splitlines():
+        if line.startswith("??"):
+            untracked += 1
+        elif line.strip():
+            dirty += 1
+
+    ahead = behind = 0
+    counts = git(repo, "rev-list", "--left-right", "--count", "@{upstream}...HEAD")
+    if counts and "\t" in counts:
+        b, a = counts.split("\t")[:2]
+        behind, ahead = int(b or 0), int(a or 0)
+
+    stash = len([l for l in git(repo, "stash", "list").splitlines() if l])
+
+    remotes = git(repo, "remote").split()
+    remote = "origin" if "origin" in remotes else (remotes[0] if remotes else None)
+
+    last = git(repo, "log", "-1", "--format=%H%x00%ct%x00%an%x00%s")
+    commit = None
+    if last and "\x00" in last:
+        h, ct, author, subject = last.split("\x00", 3)
+        commit = {
+            "hash": h[:10],
+            "time": int(ct),
+            "author": author,
+            "subject": subject,
+        }
+
+    return {
+        "branch": branch,
+        "dirty": dirty,
+        "untracked": untracked,
+        "ahead": ahead,
+        "behind": behind,
+        "stash": stash,
+        "remote": remote,
+        "commit": commit,
+    }
+
+
+# ---------------------------------------------------------------------------
+# LLM (Claude Code session) helpers
+# ---------------------------------------------------------------------------
+
+def mangle(path):
+    """Reproduce Claude Code's project-dir key: non-alnum -> '-'."""
+    return re.sub(r"[^A-Za-z0-9]", "-", path)
+
+
+EMPTY_LLM = {"sessions": 0, "last_active": None, "title": None,
+             "last_prompt": None, "last_role": None, "waiting": False,
+             "waiting_text": None}
+
+
+def _assistant_text(content):
+    """Join the text blocks of an assistant message's content."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = [b.get("text", "") for b in content
+                 if isinstance(b, dict) and b.get("type") == "text"]
+        return " ".join(p for p in parts if p).strip()
+    return ""
+
+
+def llm_status(repo):
+    """Resolve LLM-task activity for a repo via its realpath session dir.
+
+    'waiting' means the newest session's last turn is an assistant message
+    that ended its turn — i.e. the ball is in the human's court."""
+    real = os.path.realpath(repo)
+    session_dir = os.path.join(CLAUDE_PROJECTS, mangle(real))
+    if not os.path.isdir(session_dir):
+        return dict(EMPTY_LLM)
+
+    jsonl = [
+        os.path.join(session_dir, f)
+        for f in os.listdir(session_dir)
+        if f.endswith(".jsonl")
+    ]
+    if not jsonl:
+        return dict(EMPTY_LLM)
+
+    newest = max(jsonl, key=os.path.getmtime)
+    last_active = int(os.path.getmtime(newest))
+    title = last_prompt = None
+    last_msg = None
+    try:
+        for raw in open(newest, errors="ignore"):
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                d = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            t = d.get("type")
+            if t == "ai-title" and d.get("aiTitle"):
+                title = d["aiTitle"]
+            elif t == "last-prompt" and d.get("lastPrompt"):
+                last_prompt = d["lastPrompt"]
+            elif t in ("user", "assistant"):
+                last_msg = d.get("message", {})
+    except OSError:
+        pass
+
+    last_role = last_msg.get("role") if last_msg else None
+    waiting = waiting_text = None
+    if (last_role == "assistant"
+            and last_msg.get("stop_reason") in ("end_turn", "stop_sequence")):
+        waiting = True
+        waiting_text = _assistant_text(last_msg.get("content")) or None
+    else:
+        waiting = False
+
+    return {
+        "sessions": len(jsonl),
+        "last_active": last_active,
+        "title": title,
+        "last_prompt": last_prompt,
+        "last_role": last_role,
+        "waiting": waiting,
+        "waiting_text": waiting_text,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Assembly
+# ---------------------------------------------------------------------------
+
+def staleness(idle_days):
+    if idle_days is None:
+        return "unknown"
+    if idle_days < WARM_DAYS:
+        return "fresh"
+    if idle_days < STALE_DAYS:
+        return "warm"
+    return "stale"
+
+
+def attention(repo_info):
+    """A short, ordered reason this project may need attention.
+    Completed/archived projects never nag."""
+    if repo_info.get("status", "active") != "active":
+        return []
+    tags = []
+    if repo_info.get("llm", {}).get("waiting"):
+        tags.append("reply")          # agent is waiting for your reply
+    g = repo_info["git"]
+    if g["dirty"] or g["untracked"]:
+        tags.append("uncommitted")
+    if g["ahead"]:
+        tags.append("unpushed")
+    if g["stash"]:
+        tags.append("stash")
+    if repo_info["staleness"] == "stale":
+        tags.append("stale")
+    return tags
+
+
+STATUS_RANK = {"active": 0, "done": 1, "archived": 2}
+
+
+def build(roots, max_depth):
+    now = int(time.time())
+    state = load_state()
+    projects = []
+    seen_repos = set()
+    for root in roots:
+        for repo in find_repos(root, max_depth):
+            real = os.path.realpath(repo)
+            if real in seen_repos:
+                continue          # same repo reached via another root/symlink
+            seen_repos.add(real)
+            g = git_status(repo)
+            llm = llm_status(repo)
+            entry = state.get(real, {})
+
+            # "last touched" is the most recent of commit / LLM activity.
+            commit_t = g["commit"]["time"] if g["commit"] else None
+            touched = max([t for t in (commit_t, llm["last_active"]) if t], default=None)
+            idle_days = round((now - touched) / 86400, 1) if touched else None
+
+            info = {
+                "name": os.path.basename(repo),
+                "path": repo,
+                "realpath": real,
+                "root": root,
+                "git": g,
+                "llm": llm,
+                "idle_days": idle_days,
+                "staleness": staleness(idle_days),
+                "status": entry.get("status", "active"),
+                "note": entry.get("note", ""),
+                "since": entry.get("since"),
+            }
+            info["attention"] = attention(info)
+            projects.append(info)
+
+    # Default ordering: active first (done/archived sink), then anything with
+    # uncommitted/unpushed work floats up, stalest first — the "what needs me" view.
+    projects.sort(
+        key=lambda p: (
+            STATUS_RANK.get(p["status"], 0),
+            0 if p["attention"] else 1,
+            -(p["idle_days"] or 0),
+        )
+    )
+    return {"generated": now, "roots": roots, "projects": projects}
+
+
+# ---------------------------------------------------------------------------
+# Text rendering (for CLI / debugging)
+# ---------------------------------------------------------------------------
+
+def human_idle(days):
+    if days is None:
+        return "never"
+    if days < 1:
+        return "today"
+    if days < 2:
+        return "1d"
+    if days < 60:
+        return f"{int(days)}d"
+    return f"{int(days / 30)}mo"
+
+
+def render_text(doc, show_all=False):
+    rows = []
+    hidden = 0
+    for p in doc["projects"]:
+        if not show_all and p["status"] != "active":
+            hidden += 1
+            continue
+        g = p["git"]
+        dirty = f"{g['dirty']}+{g['untracked']}?" if (g["dirty"] or g["untracked"]) else "-"
+        ab = ""
+        if g["ahead"]:
+            ab += f"↑{g['ahead']}"
+        if g["behind"]:
+            ab += f"↓{g['behind']}"
+        if p["status"] != "active":
+            status = p["status"].upper() + (f": {p['note']}" if p["note"] else "")
+        else:
+            status = ",".join(p["attention"]) or "ok"
+        rows.append([
+            p["name"][:24],
+            g["branch"][:16],
+            dirty,
+            ab or "-",
+            human_idle(p["idle_days"]),
+            str(p["llm"]["sessions"]) if p["llm"]["sessions"] else "-",
+            status,
+        ])
+    headers = ["PROJECT", "BRANCH", "DIRTY", "↑↓", "IDLE", "LLM", "STATUS"]
+    widths = [max(len(headers[i]), *(len(r[i]) for r in rows)) if rows else len(headers[i])
+              for i in range(len(headers))]
+    fmt = "  ".join("{:<" + str(w) + "}" for w in widths)
+    print(fmt.format(*headers))
+    print(fmt.format(*["-" * w for w in widths]))
+    for r in rows:
+        print(fmt.format(*r))
+    if hidden:
+        print(f"\n({hidden} completed/archived hidden — use --all to show)")
+    print("\nDIRTY mod+untracked?   ↑↓ ahead/behind upstream   LLM sessions (⏳ = "
+          "agent waiting for your reply)")
+    print("STATUS reply=agent waiting, uncommitted, unpushed, stash, stale; "
+          "or DONE/ARCHIVED; ok=clean")
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--root", action="append", default=[],
+                    help="additional root to scan (repeatable)")
+    ap.add_argument("--depth", type=int, default=2,
+                    help="max directory depth to search for repos (default 2)")
+    ap.add_argument("--text", action="store_true",
+                    help="render a human table instead of JSON")
+    ap.add_argument("--all", action="store_true",
+                    help="in --text mode, also show completed/archived projects")
+    ap.add_argument("--pretty", action="store_true",
+                    help="pretty-print JSON")
+    ap.add_argument("--mark", metavar="PATH",
+                    help="mark a project's status instead of scanning")
+    ap.add_argument("--status", choices=VALID_STATUS,
+                    help="status to set with --mark (active clears the entry)")
+    ap.add_argument("--note", default="",
+                    help="optional note to store with --mark")
+    args = ap.parse_args()
+
+    if args.mark:
+        if not args.status:
+            ap.error("--mark requires --status")
+        print(set_status(args.mark, args.status, args.note))
+        return
+
+    roots = load_roots(args.root)
+    doc = build(roots, args.depth)
+
+    if args.text:
+        render_text(doc, show_all=args.all)
+    else:
+        json.dump(doc, sys.stdout, indent=2 if args.pretty else None)
+        sys.stdout.write("\n")
+
+
+if __name__ == "__main__":
+    main()

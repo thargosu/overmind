@@ -1,0 +1,277 @@
+#!/usr/bin/env python3
+"""overmind-web — view the project dashboard in a browser / on your phone.
+
+Two modes, sharing one mobile-friendly page:
+
+  serve    run a small live server (stdlib only) that re-scans on each load
+           and auto-refreshes in the browser; reachable from your phone.
+  export   write a self-contained static HTML file with the current data
+           baked in (sync it to a device, host it anywhere, cron it).
+
+Discovery (roots/depth) is delegated to overmind-scan, so it shows the same
+projects as the Emacs dashboard.
+
+Security: the page reveals project names, paths and LLM prompts/last messages.
+`serve` listens on all interfaces so a phone can reach it — put it on a trusted
+network, and/or pass --token SECRET (then open ...?token=SECRET).
+
+Usage:
+  overmind-web serve [--host H] [--port P] [--token T]
+  overmind-web export [--out FILE]
+"""
+
+import argparse
+import json
+import os
+import socket
+import subprocess
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
+
+SCAN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "overmind-scan")
+
+PAGE = r"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark light">
+<title>Overmind</title>
+<style>
+  :root { --bg:#0f1115; --card:#181b22; --mut:#8a93a6; --line:#262b36;
+          --fresh:#3fb950; --warm:#d29922; --stale:#f85149; --llm:#a371f7;
+          --txt:#e6e9ef; --accent:#58a6ff; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:15px/1.4 -apple-system,system-ui,Segoe UI,Roboto,sans-serif;
+         background:var(--bg); color:var(--txt);
+         padding:env(safe-area-inset-top) env(safe-area-inset-right) 2rem env(safe-area-inset-left); }
+  header { position:sticky; top:0; background:var(--bg); border-bottom:1px solid var(--line);
+           padding:.7rem .9rem .5rem; z-index:5; }
+  h1 { margin:0; font-size:1.1rem; letter-spacing:.02em; }
+  h1 span { color:var(--mut); font-weight:400; font-size:.8rem; margin-left:.4rem; }
+  .filters { display:flex; gap:.4rem; flex-wrap:wrap; margin-top:.5rem; }
+  .chip { border:1px solid var(--line); background:var(--card); color:var(--txt);
+          border-radius:999px; padding:.25rem .7rem; font-size:.8rem; cursor:pointer; }
+  .chip.on { background:var(--accent); color:#06121f; border-color:var(--accent); font-weight:600; }
+  main { padding:.6rem .7rem; display:flex; flex-direction:column; gap:.5rem; }
+  .card { background:var(--card); border:1px solid var(--line); border-left-width:4px;
+          border-radius:10px; padding:.55rem .7rem; }
+  .card.fresh { border-left-color:var(--fresh); }
+  .card.warm  { border-left-color:var(--warm); }
+  .card.stale { border-left-color:var(--stale); }
+  .card.unknown { border-left-color:var(--line); }
+  .card.done { opacity:.5; border-left-color:var(--mut); }
+  .r1 { display:flex; align-items:baseline; justify-content:space-between; gap:.5rem; }
+  .name { font-weight:600; }
+  .idle { color:var(--mut); font-size:.78rem; white-space:nowrap; }
+  .r2 { color:var(--mut); font-size:.82rem; margin-top:.15rem;
+        overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .badges { display:flex; gap:.3rem; flex-wrap:wrap; margin-top:.4rem; }
+  .b { font-size:.72rem; border-radius:6px; padding:.08rem .4rem; border:1px solid var(--line); }
+  .b.reply { background:rgba(63,185,80,.15); border-color:var(--fresh); color:var(--fresh); font-weight:600; }
+  .b.git  { background:rgba(210,153,34,.13); border-color:var(--warm); color:var(--warm); }
+  .b.stale{ color:var(--stale); border-color:var(--stale); }
+  .b.done { color:var(--mut); }
+  .llm { margin-top:.4rem; font-size:.8rem; color:var(--llm);
+         border-top:1px dashed var(--line); padding-top:.35rem; }
+  .llm .q { color:var(--txt); }
+  .empty { color:var(--mut); text-align:center; padding:2rem; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Overmind <span id="meta"></span></h1>
+  <div class="filters">
+    <button class="chip on" data-f="active">Active</button>
+    <button class="chip" data-f="attention">Needs attention</button>
+    <button class="chip" data-f="waiting">⏳ Waiting</button>
+    <button class="chip" data-f="all">All incl. archived</button>
+  </div>
+</header>
+<main id="list"></main>
+<script>
+const EMBED = __DATA__;
+const LIVE = __LIVE__;
+let doc = EMBED, filter = "active";
+
+function esc(s){ return (s==null?"":String(s)).replace(/[&<>"]/g,
+  c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])); }
+function idleStr(d){ if(d==null) return "never"; if(d<1) return "today";
+  if(d<2) return "1d"; if(d<60) return Math.trunc(d)+"d"; return Math.trunc(d/30)+"mo"; }
+
+function keep(p){
+  const active = p.status === "active";
+  if(filter==="all") return true;
+  if(!active) return false;
+  if(filter==="attention") return (p.attention||[]).length>0;
+  if(filter==="waiting") return !!(p.llm && p.llm.waiting);
+  return true; // active
+}
+
+function card(p){
+  const g=p.git, l=p.llm||{}, done=p.status!=="active";
+  const cls = done ? "done" : (p.staleness||"unknown");
+  const badges=[];
+  if(l.waiting) badges.push('<span class="b reply">⏳ reply</span>');
+  if(done) badges.push('<span class="b done">'+esc(p.status.toUpperCase())+'</span>');
+  if(g.dirty||g.untracked) badges.push('<span class="b git">'+g.dirty+'+'+g.untracked+'?</span>');
+  if(g.ahead) badges.push('<span class="b git">↑'+g.ahead+'</span>');
+  if(g.behind) badges.push('<span class="b git">↓'+g.behind+'</span>');
+  if(g.stash) badges.push('<span class="b">stash '+g.stash+'</span>');
+  if(!done && p.staleness==="stale") badges.push('<span class="b stale">stale</span>');
+  const subj = g.commit ? g.commit.subject : "no commits";
+  let llm="";
+  if(l.sessions){
+    const n=l.sessions+" session"+(l.sessions>1?"s":"");
+    if(l.waiting && l.waiting_text)
+      llm='<div class="llm">⏳ waiting — <span class="q">'+esc(l.waiting_text.slice(0,180))+'</span></div>';
+    else if(l.title)
+      llm='<div class="llm">'+esc(n)+' · “'+esc(l.title)+'”</div>';
+    else
+      llm='<div class="llm">'+esc(n)+'</div>';
+  }
+  return '<div class="card '+cls+'">'
+    +'<div class="r1"><span class="name">'+esc(p.name)+'</span>'
+    +'<span class="idle">'+esc(g.branch||"?")+' · '+idleStr(p.idle_days)+'</span></div>'
+    +'<div class="r2">'+esc(subj)+'</div>'
+    +(badges.length?'<div class="badges">'+badges.join("")+'</div>':"")
+    +llm+'</div>';
+}
+
+function render(){
+  const list=document.getElementById("list");
+  const ps=(doc.projects||[]).filter(keep);
+  list.innerHTML = ps.length ? ps.map(card).join("")
+    : '<div class="empty">Nothing here.</div>';
+  const when = doc.generated ? new Date(doc.generated*1000).toLocaleTimeString() : "";
+  document.getElementById("meta").textContent =
+    ps.length+"/"+(doc.projects||[]).length+(when?" · "+when:"");
+}
+
+document.querySelectorAll(".chip").forEach(c=>c.addEventListener("click",()=>{
+  document.querySelectorAll(".chip").forEach(x=>x.classList.remove("on"));
+  c.classList.add("on"); filter=c.dataset.f; render();
+}));
+
+async function poll(){
+  try{ const r=await fetch("api/status"); if(r.ok){ doc=await r.json(); render(); } }
+  catch(e){}
+}
+render();
+if(LIVE){ setInterval(poll, 30000); }
+</script>
+</body>
+</html>
+"""
+
+
+def scan(extra_args):
+    r = subprocess.run([SCAN, *extra_args], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"overmind-scan failed: {r.stderr.strip()}")
+    return json.loads(r.stdout)
+
+
+def page(doc, live):
+    return (PAGE
+            .replace("__DATA__", json.dumps(doc))
+            .replace("__LIVE__", "true" if live else "false"))
+
+
+def lan_ip():
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("192.0.2.1", 1))   # TEST-NET-1; no packets actually sent
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except OSError:
+        return "127.0.0.1"
+
+
+def make_handler(scan_args, token):
+    def authed(qs):
+        return (not token) or (qs.get("token", [None])[0] == token)
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass  # quiet
+
+        def _send(self, code, body, ctype):
+            data = body.encode() if isinstance(body, str) else body
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(data)
+
+        def do_GET(self):
+            u = urlparse(self.path)
+            qs = parse_qs(u.query)
+            if not authed(qs):
+                self._send(403, "forbidden: add ?token=...", "text/plain")
+                return
+            try:
+                if u.path in ("/", "/index.html"):
+                    self._send(200, page(scan(scan_args), live=True), "text/html; charset=utf-8")
+                elif u.path == "/api/status":
+                    self._send(200, json.dumps(scan(scan_args)), "application/json")
+                else:
+                    self._send(404, "not found", "text/plain")
+            except Exception as e:  # keep the server alive on scan errors
+                self._send(500, f"error: {e}", "text/plain")
+
+    return Handler
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--root", action="append", default=[], help="extra root (passed to scan)")
+    common.add_argument("--depth", type=int, default=2, help="scan depth")
+
+    sv = sub.add_parser("serve", parents=[common], help="run the live server")
+    sv.add_argument("--host", default="0.0.0.0")
+    sv.add_argument("--port", type=int, default=8787)
+    sv.add_argument("--token", default=os.environ.get("OVERMIND_TOKEN", ""))
+
+    ex = sub.add_parser("export", parents=[common], help="write a static HTML file")
+    ex.add_argument("--out", default="overmind.html")
+
+    args = ap.parse_args()
+    scan_args = ["--depth", str(args.depth)]
+    for r in args.root:
+        scan_args += ["--root", r]
+
+    if args.cmd == "export":
+        html_text = page(scan(scan_args), live=False)
+        with open(args.out, "w") as fh:
+            fh.write(html_text)
+        print(f"wrote {args.out} ({len(html_text)} bytes)")
+        return
+
+    # serve
+    handler = make_handler(scan_args, args.token)
+    httpd = ThreadingHTTPServer((args.host, args.port), handler)
+    tok = f"?token={args.token}" if args.token else ""
+    print("Overmind web — Ctrl-C to stop")
+    print(f"  local : http://127.0.0.1:{args.port}/{tok}")
+    if args.host in ("0.0.0.0", "::"):
+        print(f"  phone : http://{lan_ip()}:{args.port}/{tok}")
+    if not args.token:
+        print("  ! no --token set: anyone on this network can read your project data")
+    sys.stdout.flush()
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\nstopped")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""overmind-pull — safely bring each project's default branch up to date.
+
+For every monitored git repo that has a remote, fetch and then update its
+default branch (main/master) to the remote WITHOUT ever risking local work:
+
+  * a dirty working tree is never stashed, reset, or discarded;
+  * the default branch is fast-forwarded when it is NOT checked out
+    (the working tree is never touched in that case);
+  * when the default branch IS checked out and the tree is clean, it is
+    rebased onto the remote;
+  * a rebase that hits conflicts is aborted, leaving the repo exactly as found;
+  * local divergence (non-fast-forward) is reported, never forced;
+  * branches other than the default are left alone.
+
+Repo discovery (roots, depth, config) is delegated to overmind-scan, so this
+shares the same project list. Completed/archived projects are skipped unless
+--all is given.
+
+Usage:
+  overmind-pull                 # update all active repos with a remote
+  overmind-pull --dry-run       # fetch + report the plan, change nothing local
+  overmind-pull --all           # include completed/archived projects
+  overmind-pull PATH [PATH...]  # only these repos
+"""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+
+SCAN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "overmind-scan")
+
+# Terminal colours (disabled when not a tty).
+_tty = sys.stdout.isatty()
+def c(code, s):
+    return f"\033[{code}m{s}\033[0m" if _tty else s
+GREEN, YELLOW, RED, DIM, BOLD = "32", "33", "31", "2", "1"
+
+
+def run(repo, *args, timeout=120):
+    """Run a git command in repo; return the CompletedProcess."""
+    return subprocess.run(
+        ["git", "-C", repo, *args],
+        capture_output=True, text=True, timeout=timeout,
+    )
+
+
+def ok(repo, *args):
+    return run(repo, *args).returncode == 0
+
+
+def out(repo, *args):
+    r = run(repo, *args)
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def last_err(proc):
+    lines = [l for l in (proc.stderr or "").splitlines() if l.strip()]
+    return lines[-1].strip() if lines else (proc.stdout or "").strip()
+
+
+def default_branch(repo, remote):
+    """Best-effort name of the remote's default branch."""
+    head = out(repo, "symbolic-ref", "--quiet", "--short",
+               f"refs/remotes/{remote}/HEAD")
+    if head:
+        return head.split("/", 1)[1] if "/" in head else head
+    for cand in ("main", "master"):
+        if ok(repo, "show-ref", "--verify", "--quiet",
+              f"refs/remotes/{remote}/{cand}"):
+            return cand
+    up = out(repo, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}")
+    if "/" in up:
+        return up.split("/", 1)[1]
+    return None
+
+
+def is_dirty(repo):
+    return bool(out(repo, "status", "--porcelain", "--untracked-files=no"))
+
+
+def rev(repo, ref):
+    return out(repo, "rev-parse", "--verify", "--quiet", ref)
+
+
+def update_repo(repo, remote, dry_run):
+    """Return (level, message). level in {ok, info, warn, err}."""
+    fetched = run(repo, "fetch", "--prune", remote)
+    if fetched.returncode != 0:
+        return ("err", f"fetch failed: {last_err(fetched)}")
+
+    branch = default_branch(repo, remote)
+    if not branch:
+        return ("warn", "could not determine default branch")
+
+    remote_ref = f"{remote}/{branch}"
+    if not rev(repo, remote_ref):
+        return ("warn", f"no remote branch {remote_ref}")
+
+    cur = out(repo, "rev-parse", "--abbrev-ref", "HEAD")  # 'HEAD' if detached
+    local = rev(repo, branch)
+    target = rev(repo, remote_ref)
+
+    on_default = cur == branch
+
+    # Already current?
+    if local and local == target:
+        return ("ok", f"{branch}: up to date")
+
+    if on_default:
+        if is_dirty(repo):
+            return ("warn", f"on {branch} but working tree dirty — skipped")
+        if dry_run:
+            behind = out(repo, "rev-list", "--count", f"{branch}..{remote_ref}")
+            ahead = out(repo, "rev-list", "--count", f"{remote_ref}..{branch}")
+            return ("info", f"would rebase {branch} onto {remote_ref} "
+                            f"(+{ahead or 0}/-{behind or 0})")
+        reb = run(repo, "rebase", remote_ref)
+        if reb.returncode != 0:
+            run(repo, "rebase", "--abort")
+            return ("err", f"{branch}: rebase conflict — aborted, left untouched")
+        return ("ok", f"{branch}: rebased onto {remote_ref}")
+
+    # Not on the default branch: fast-forward the local ref only (safe — the
+    # working tree isn't touched because we're not on it). Non-ff is rejected.
+    if dry_run:
+        if not local:
+            return ("info", f"would create local {branch} from {remote_ref}")
+        if ok(repo, "merge-base", "--is-ancestor", branch, remote_ref):
+            behind = out(repo, "rev-list", "--count", f"{branch}..{remote_ref}")
+            return ("info", f"would fast-forward {branch} (+{behind or 0}) "
+                            f"[on {cur}]")
+        return ("warn", f"{branch} has diverged from {remote_ref} — would skip")
+
+    ff = run(repo, "fetch", remote, f"{branch}:{branch}")
+    if ff.returncode != 0:
+        return ("warn", f"{branch} diverged from {remote_ref} — skipped "
+                        f"(you are on {cur})")
+    return ("ok", f"{branch}: fast-forwarded [on {cur}]")
+
+
+def gather(scan_args):
+    r = subprocess.run([SCAN, *scan_args], capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.exit(f"overmind-scan failed: {r.stderr.strip()}")
+    return json.loads(r.stdout)["projects"]
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("paths", nargs="*", help="limit to these repo paths")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="fetch and report the plan; change nothing local")
+    ap.add_argument("--all", action="store_true",
+                    help="include completed/archived projects")
+    ap.add_argument("--root", action="append", default=[], help="extra root (passed to scan)")
+    ap.add_argument("--depth", type=int, default=2, help="scan depth")
+    args = ap.parse_args()
+
+    scan_args = ["--depth", str(args.depth)]
+    for r in args.root:
+        scan_args += ["--root", r]
+    projects = gather(scan_args)
+
+    if args.paths:
+        wanted = {os.path.realpath(os.path.expanduser(p)) for p in args.paths}
+        projects = [p for p in projects if p["realpath"] in wanted]
+
+    targets, skipped_norem, skipped_status = [], 0, 0
+    for p in projects:
+        if not p["git"].get("remote"):
+            skipped_norem += 1
+            continue
+        if not args.all and p.get("status", "active") != "active":
+            skipped_status += 1
+            continue
+        targets.append(p)
+
+    if args.dry_run:
+        print(c(BOLD, "DRY RUN — no local branch will be changed\n"))
+
+    counts = {"ok": 0, "info": 0, "warn": 0, "err": 0}
+    width = max((len(p["name"]) for p in targets), default=10)
+    for p in targets:
+        level, msg = update_repo(p["path"], p["git"]["remote"], args.dry_run)
+        counts[level] += 1
+        colour = {"ok": GREEN, "info": DIM, "warn": YELLOW, "err": RED}[level]
+        glyph = {"ok": "✓", "info": "·", "warn": "!", "err": "✗"}[level]
+        print(f"{c(colour, glyph)} {p['name']:<{width}}  {c(colour, msg)}")
+
+    print()
+    print(f"{counts['ok']} updated/current, {counts['warn']} skipped, "
+          f"{counts['err']} failed"
+          + (f", {counts['info']} planned" if args.dry_run else "")
+          + f"  ({skipped_norem} no-remote"
+          + (f", {skipped_status} completed/archived" if skipped_status else "")
+          + " not touched)")
+    sys.exit(1 if counts["err"] else 0)
+
+
+if __name__ == "__main__":
+    main()

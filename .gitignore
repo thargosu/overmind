@@ -1,0 +1,12 @@
+# Personal / local — never publish
+.agent-shell/
+.claude/
+
+# Generated elisp (package-vc / byte-compiler)
+*.elc
+*-autoloads.el
+*-pkg.el
+
+# Python
+__pycache__/
+*.pyc

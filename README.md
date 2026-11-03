@@ -1,0 +1,190 @@
+# Overmind
+
+A supervisor for all your ongoing projects. One view of every git repository
+you care about — what's dirty, what's unpushed, what's been idle for months,
+and which ones have recent **LLM task** activity — so nothing silently stales
+and you always know where to point your attention next.
+
+Built Emacs-first (where you already launch LLM tasks via `agent-shell`),
+backed by a dependency-free JSON scanner that a web dashboard can reuse.
+
+## Components
+
+| File | Role |
+|------|------|
+| `bin/overmind-scan` | Scans monitored roots, emits project status as JSON (or a text table). Pure Python 3, no dependencies. |
+| `bin/overmind-pull` | Safely fetches and updates the default branch of every repo with a remote. |
+| `bin/overmind-web` | Serves (or exports) a mobile-friendly HTML dashboard from the same scan data. |
+| `overmind.el` | Emacs `tabulated-list` dashboard that renders the scan and lets you act on any project. |
+
+## Monitored roots
+
+Configure the directories to watch in `~/.config/overmind/roots.txt` — one
+path per line, `#` for comments:
+
+```
+~/dev
+~/work/clients
+~/some path/with spaces
+```
+
+Paths may contain spaces — write them literally, no quoting.
+
+With no config file, Overmind falls back to scanning `~/dev`. You can also add
+roots ad-hoc with `--root` (CLI) or `overmind-extra-roots` (Emacs).
+
+Repositories are found up to `--depth` levels deep (default 2); the scanner
+never descends *into* a repo looking for more.
+
+## What it tracks
+
+For each repo:
+
+- **Git health** — branch, uncommitted + untracked counts, ahead/behind
+  upstream, stash count, last commit (hash, author, subject, time).
+- **Idle time** — days since the most recent of {last commit, last LLM
+  activity}, bucketed fresh (<7d) / warm (<30d) / stale (≥30d).
+- **LLM tasks** — resolved from Claude Code's session store
+  (`~/.claude/projects/<mangled-realpath>/*.jsonl`): session count, last
+  activity time, the AI-generated session title, and the last prompt.
+  Symlinked repos resolve correctly (sessions are keyed by *real* path).
+- **Agent waiting for a reply** — whether the newest session's last turn is an
+  assistant message that ended its turn (the ball is in your court). The
+  agent's final message is captured so you can see what it's waiting on. Shown
+  as `N⏳` in the LLM column and a `reply` attention tag.
+- **Attention tags** — `reply`, `uncommitted`, `unpushed`, `stash`, `stale`.
+
+Default ordering floats anything with unfinished work to the top, stalest
+first — the "what's rotting that I started" view.
+
+## Updating all repos safely
+
+`bin/overmind-pull` brings every repo with a remote up to date — without ever
+risking local work:
+
+- a dirty working tree is **never** stashed, reset, or discarded;
+- the default branch (main/master) is **fast-forwarded** when it isn't checked
+  out (the working tree is never touched in that case);
+- when the default branch **is** checked out and clean, it is **rebased** onto
+  the remote; untracked files don't block this;
+- a rebase that hits conflicts is **aborted**, leaving the repo exactly as
+  found;
+- local divergence (non-fast-forward) is **reported, not forced**;
+- branches other than the default are left alone.
+
+```sh
+bin/overmind-pull             # update all active repos with a remote
+bin/overmind-pull --dry-run   # fetch + report the plan, change nothing local
+bin/overmind-pull --all       # include completed/archived projects
+bin/overmind-pull ~/dev/foo   # only the given repo(s)
+```
+
+Repo discovery is delegated to `overmind-scan`, so it uses the same project
+list; completed/archived projects are skipped unless `--all`. In Emacs, press
+`P` (or `C-u P` for a dry run) — it runs asynchronously in `*overmind-pull*`
+and refreshes the dashboard when done.
+
+## Web dashboard (phone-friendly)
+
+`bin/overmind-web` renders the same scan data as a responsive HTML page —
+cards colour-coded by staleness, with filter chips for Active / Needs
+attention / ⏳ Waiting / All, and the agent's pending message inline.
+
+```sh
+bin/overmind-web serve                 # live server, auto-refresh every 30s
+bin/overmind-web serve --token SECRET  # require ?token=SECRET
+bin/overmind-web export --out site.html  # static file, data baked in
+```
+
+`serve` listens on all interfaces and prints a `phone :` URL (your LAN IP) to
+open on a handset; it re-scans on each load. `export` writes a self-contained
+file you can sync or host anywhere (no server, data frozen at export time).
+
+**Security:** the page reveals project names, paths, and LLM prompts/last
+messages. Only `serve` on a trusted network, and/or pass `--token` (or set
+`OVERMIND_TOKEN`). In Emacs, `W` starts the server (`C-u W` exports a file);
+`M-x overmind-web-stop` stops it.
+
+## Completing / archiving projects
+
+A project that's finished isn't stale — it's done. Mark it so it stops
+nagging: it's cleared from attention, sunk to the bottom, and hidden by
+default (a toggle reveals it).
+
+Status lives in `~/.config/overmind/state.json`, keyed by the repo's real
+path, with three values: `active` (default), `done`, `archived`. `done` and
+`archived` behave the same (both silence a project); the difference is
+intent — finished vs set-aside.
+
+From the CLI:
+
+```sh
+bin/overmind-scan --mark ~/dev/myproject --status done --note "shipped"
+bin/overmind-scan --mark ~/dev/myproject --status active   # reactivate (clears it)
+bin/overmind-scan --text --all                            # include done/archived
+```
+
+From Emacs, on the project's line: `c` complete · `x` archive · `u`
+reactivate · `A` show/hide completed+archived. Marking prompts for an
+optional note shown in the Status column.
+
+## CLI
+
+```sh
+bin/overmind-scan --text          # human table
+bin/overmind-scan --pretty        # pretty JSON
+bin/overmind-scan --root ~/work   # add a root for this run
+```
+
+## Emacs
+
+Load it and run the dashboard:
+
+```elisp
+(add-to-list 'load-path "~/dev/overmind")
+(require 'overmind)
+(global-set-key (kbd "C-c o") #'overmind)   ; optional
+```
+
+Then `M-x overmind`. Keys in the dashboard:
+
+| Key | Action |
+|-----|--------|
+| `?` | legend — explains every column, value, and key |
+| `g` | refresh (re-scan) |
+| `RET` / `o` | open project in Dired |
+| `m` | `magit-status` |
+| `t` | open a terminal in the project |
+| `l` | **start / resume an LLM task** in this project |
+| `v` | show last LLM title + prompt |
+| `c` | mark **completed** (prompts for a note) |
+| `x` | **archive** (prompts for a note) |
+| `u` | reactivate (clear completed/archived) |
+| `P` | safely pull+rebase all repos (`C-u P` = dry run) |
+| `W` | start web server (`C-u W` = export static HTML) |
+| `S` | toggle attention-only ↔ all active |
+| `w` | toggle showing only "agent waiting for a reply" |
+| `A` | toggle showing completed/archived |
+| click a column header | sort by it |
+
+### Starting an LLM task
+
+`l` sets `default-directory` to the project and calls
+`overmind-llm-function` (default: `agent-shell` if present, else a terminal so
+you can launch your LLM manually). Point it at whatever you use:
+
+```elisp
+(setq overmind-llm-function
+      (lambda (project) (agent-shell)))   ; default-directory is already set
+```
+
+## A web dashboard (optional, later)
+
+`overmind-scan`'s JSON is the single source of truth. A static page that
+polls `overmind-scan` (via a tiny `http.server` wrapper or cron-written
+`status.json`) would render the same data in a browser with zero changes to
+the scanner. Not built yet — ask if you want it.
+
+## License
+
+GPL-3.0-or-later; see [LICENSE](LICENSE).
