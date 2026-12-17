@@ -1917,8 +1917,8 @@ kept, should you watch it again."
     (princ "y / ! allow / always allow straight from a ⚠ row   r reply from the row\n")
     (princ "TAB next project waiting on you   T open latest transcript\n")
     (princ "s new task: type a prompt, a new agent starts on it in the background\n")
-    (princ "p preset (commit, push, wrap up... see overmind-presets) to the\n")
-    (princ "  project's agent; a busy agent gets it after its turn.  C-u p sends\n")
+    (princ "a preset (commit, push, wrap up... see overmind-presets) to the\n")
+    (princ "  project's agent; a busy agent gets it after its turn.  C-u a sends\n")
     (princ "  it to several projects (those with uncommitted/unpushed work proposed)\n")
     (princ "N note where you left off (shown as ✎ in Context while newer than\n")
     (princ "  the conversation, and in the row hint and v panel)\n")
@@ -2027,7 +2027,7 @@ Runs asynchronously; the dashboard refreshes when it finishes."
   (define-key map (kbd "!")   #'overmind-allow-always)
   (define-key map (kbd "r")   #'overmind-reply)
   (define-key map (kbd "s")   #'overmind-task)
-  (define-key map (kbd "p")   #'overmind-preset)
+  (define-key map (kbd "a")   #'overmind-preset)
   (define-key map (kbd "N")   #'overmind-resume-note)
   (define-key map (kbd "TAB") #'overmind-next-question)
   (define-key map (kbd "f")   #'overmind-toggle-follow)
@@ -2070,7 +2070,7 @@ Runs asynchronously; the dashboard refreshes when it finishes."
               '("%e " mode-line-buffer-identification
                 "  " (:eval overmind--summary)
                 (:eval (when-let* ((u (overmind--usage-mode-line))) (concat "   " u)))
-                "   " (:propertize "?:legend RET:agent v:question TAB:next y/!:allow r:reply s:task p:preset"
+                "   " (:propertize "?:legend RET:agent v:question TAB:next y/!:allow r:reply s:task a:preset"
                                    face shadow)))
   (tabulated-list-init-header))
 

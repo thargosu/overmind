@@ -243,7 +243,7 @@ Then `M-x overmind`. Keys in the dashboard:
 | `y` / `!` | allow / always allow the pending permission of a `⚠` row directly (Context shows what it is) |
 | `r` | type a reply and send it to the project's agent without leaving the dashboard (queued if it is busy; offers a new agent if none) |
 | `s` | **start a new task**: type a prompt, a new agent starts on it in the background |
-| `p` | send a **preset** (commit, commit and push, push, pull, status, wrap up) to the project's agent; `C-u p` sends it to several projects at once |
+| `a` | send a **preset** (commit, commit and push, push, pull, status, wrap up) to the project's agent; `C-u a` sends it to several projects at once |
 | `TAB` | jump to the next project where an agent waits on you |
 | `T` | open the latest agent-shell transcript |
 | `N` | **note where you left off** (empty clears); shown as `✎` in Context while newer than the conversation, and in the row hint, `v` panel and web view |
@@ -285,7 +285,7 @@ with `overmind-watch-notify`.
 shell starts in the background (`RET` on the row goes to it). The agent is
 the one agent-shell would start by default, else agent-shell's picker asks.
 
-`p` sends a preset prompt from `overmind-presets` to the project's agent: an
+`a` sends a preset prompt from `overmind-presets` to the project's agent: an
 open shell gets it (a busy one after its current turn, via agent-shell's
 prompt queue), otherwise a new agent starts on it. Anything typed that is
 not a preset name is sent as is. The defaults cover git chores:
@@ -299,7 +299,7 @@ not a preset name is sent as is. The defaults cover git chores:
 | status | summarize the repo's state and next step, changing nothing |
 | wrap up | commit work in progress and say where things stand |
 
-`C-u p` sends one preset to several projects: those shown with uncommitted
+`C-u a` sends one preset to several projects: those shown with uncommitted
 or unpushed work are proposed, and you edit the list before confirming. The
 agent for new shells is asked once. Agents still ask permission before
 running commands, so the pushes show up as `⚠ perm` rows to approve with `y`.
