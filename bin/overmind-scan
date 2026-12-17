@@ -4,7 +4,8 @@
 Walks each configured root, finds git repositories, and for every repo
 reports git health (branch, uncommitted changes, ahead/behind, last commit,
 idle time) and LLM activity resolved from Claude Code's session store
-(~/.claude/projects/<mangled-realpath>/*.jsonl).
+(~/.claude/projects/<mangled-realpath>/*.jsonl) and from the newest
+agent-shell transcript in the repo (.agent-shell/transcripts/*.md, any agent).
 
 Output is a JSON document on stdout (the data source for overmind.el and any
 future web dashboard). Use --text for a quick human-readable table.
@@ -13,6 +14,8 @@ No third-party dependencies.
 """
 
 import argparse
+import concurrent.futures
+import hashlib
 import json
 import os
 import re
@@ -33,6 +36,11 @@ DEFAULT_ROOTS = [
 CONFIG_FILE = os.path.expanduser("~/.config/overmind/roots.txt")
 STATE_FILE = os.path.expanduser("~/.config/overmind/state.json")
 CLAUDE_PROJECTS = os.path.expanduser("~/.claude/projects")
+CACHE_FILE = os.path.join(
+    os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
+    "overmind", "scan-cache.json")
+CACHE_VERSION = 1
+WORKERS = 8           # repos scanned in parallel (git runs as subprocesses)
 
 VALID_STATUS = ("active", "done", "archived")
 
@@ -147,24 +155,30 @@ def find_repos(root, max_depth):
 
 
 def git_status(repo):
-    """Collect git health for a repo."""
-    branch = git(repo, "rev-parse", "--abbrev-ref", "HEAD") or "?"
-
-    porcelain = git(repo, "status", "--porcelain")
+    """Collect git health for a repo (three git calls)."""
+    # One porcelain v2 call gives branch, ahead/behind, stash count and the
+    # changed/untracked entries.
+    branch, ahead, behind, stash = "?", 0, 0, 0
     dirty = untracked = 0
-    for line in porcelain.splitlines():
-        if line.startswith("??"):
+    initial = False
+    status = git(repo, "status", "--porcelain=v2", "--branch", "--show-stash")
+    for line in status.splitlines():
+        if line.startswith("# branch.oid "):
+            initial = line.endswith("(initial)")
+        elif line.startswith("# branch.head "):
+            head = line[len("# branch.head "):]
+            branch = "HEAD" if head == "(detached)" else head
+        elif line.startswith("# branch.ab "):
+            parts = line.split()
+            ahead, behind = abs(int(parts[2])), abs(int(parts[3]))
+        elif line.startswith("# stash "):
+            stash = int(line.split()[2])
+        elif line.startswith("? "):
             untracked += 1
-        elif line.strip():
+        elif line[:2] in ("1 ", "2 ", "u "):
             dirty += 1
-
-    ahead = behind = 0
-    counts = git(repo, "rev-list", "--left-right", "--count", "@{upstream}...HEAD")
-    if counts and "\t" in counts:
-        b, a = counts.split("\t")[:2]
-        behind, ahead = int(b or 0), int(a or 0)
-
-    stash = len([l for l in git(repo, "stash", "list").splitlines() if l])
+    if initial:
+        branch = "?"           # no commits yet (matches rev-parse failing)
 
     remotes = git(repo, "remote").split()
     remote = "origin" if "origin" in remotes else (remotes[0] if remotes else None)
@@ -196,6 +210,78 @@ def git_status(repo):
 # LLM (Claude Code session) helpers
 # ---------------------------------------------------------------------------
 
+# Session files and transcripts are append-only and can reach tens of MB, so
+# they are parsed incrementally: the cache keeps, per file, the byte offset
+# parsed so far and the parser state, and each scan only reads new bytes.
+
+def load_cache():
+    cache = {"version": CACHE_VERSION, "files": {}}
+    try:
+        with open(CACHE_FILE) as fh:
+            stored = json.load(fh)
+        if stored.get("version") == CACHE_VERSION:
+            cache = stored
+    except (OSError, ValueError):
+        pass
+    cache["used"] = set()          # files parsed by this scan (not saved)
+    return cache
+
+
+def save_cache(cache):
+    """Write the cache, keeping only the entries used by this scan."""
+    used = cache.pop("used", set())
+    cache["files"] = {k: v for k, v in cache["files"].items() if k in used}
+    try:
+        os.makedirs(os.path.dirname(CACHE_FILE), exist_ok=True)
+        tmp = CACHE_FILE + ".%d.tmp" % os.getpid()
+        with open(tmp, "w") as fh:
+            json.dump(cache, fh)
+        os.replace(tmp, CACHE_FILE)
+    except OSError:
+        pass
+
+
+def _head_sig(fh):
+    fh.seek(0)
+    return hashlib.sha1(fh.read(256)).hexdigest()
+
+
+def parse_incremental(cache, path, kind, init, step, tail_start=None):
+    """Feed the not-yet-parsed complete lines of PATH to STEP(state, line).
+
+    The state (a JSON-able dict, initially INIT()) and the offset are cached
+    under PATH; a file that shrank or whose first bytes changed is reparsed
+    from scratch.  TAIL_START(size), when given, picks where a fresh parse
+    may start (a later offset skips history that cannot affect the result).
+    Returns (state, trailing partial line as bytes)."""
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as fh:
+            sig = _head_sig(fh)
+            entry = cache["files"].get(path)
+            if (not entry or entry.get("kind") != kind or entry.get("sig") != sig
+                    or entry.get("offset", 0) > size):
+                start = tail_start(size) if tail_start else 0
+                if start:
+                    fh.seek(start)
+                    fh.readline()            # resync on a line boundary
+                    start = fh.tell()
+                entry = {"kind": kind, "sig": sig, "offset": start,
+                         "state": init(), "from_tail": bool(start)}
+            fh.seek(entry["offset"])
+            data = fh.read(size - entry["offset"])
+    except OSError:
+        return init(), b""
+    cut = data.rfind(b"\n") + 1
+    state = entry["state"]
+    for line in data[:cut].split(b"\n")[:-1] if cut else []:
+        step(state, line.decode("utf-8", "replace"))
+    entry["offset"] += cut
+    cache["files"][path] = entry
+    cache["used"].add(path)
+    return state, data[cut:]
+
+
 def mangle(path):
     """Reproduce Claude Code's project-dir key: non-alnum -> '-'."""
     return re.sub(r"[^A-Za-z0-9]", "-", path)
@@ -217,64 +303,192 @@ def _assistant_text(content):
     return ""
 
 
-def llm_status(repo):
+TRANSCRIPT_DIR = os.path.join(".agent-shell", "transcripts")
+PROMPT_MAX = 300
+
+
+def _transcript_init():
+    return {"agent": None, "first": None, "last": None, "line": 0,
+            "front": False, "user": False, "fence": 0, "buf": []}
+
+
+def _transcript_flush(st):
+    text = " ".join(" ".join(st["buf"]).split())[:PROMPT_MAX]
+    if text:
+        st["first"] = st["first"] or text
+        st["last"] = text
+    st["buf"] = []
+
+
+def _transcript_step(st, line):
+    i = st["line"]
+    st["line"] += 1
+    if i == 0 and line.strip() == "---":
+        st["front"] = True
+        return
+    if st["front"]:
+        if line.strip() == "---":
+            st["front"] = False
+        elif line.startswith("agent:"):
+            st["agent"] = line.split(":", 1)[1].strip().strip('"') or None
+        return
+    # Tool output is fenced and may itself quote "## User" lines (e.g.
+    # another transcript): skip fenced blocks entirely.
+    stripped = line.strip()
+    ticks = len(stripped) - len(stripped.lstrip("`"))
+    if st["fence"]:
+        if ticks >= st["fence"] and stripped == "`" * ticks:
+            st["fence"] = 0
+        return
+    if ticks >= 3:
+        st["fence"] = ticks
+        return
+    if line.startswith("## ") or line.startswith("### "):
+        if st["user"]:
+            _transcript_flush(st)
+        st["user"] = line.startswith("## User")
+        st["buf"] = []
+    elif st["user"] and sum(len(b) for b in st["buf"]) < 2 * PROMPT_MAX:
+        st["buf"].append(stripped)
+
+
+def transcript_status(repo, cache):
+    """Summarise the newest agent-shell transcript in REPO, any agent.
+
+    agent-shell writes .agent-shell/transcripts/<timestamp>.md with a YAML
+    front matter (agent, started, ...) and one "## User (...)" section per
+    prompt. Returns the agent name, the first prompt (the conversation's
+    topic), the last prompt (where you left off) and the file's mtime, or
+    None when the repo has no transcript."""
+    tdir = os.path.join(repo, TRANSCRIPT_DIR)
+    try:
+        files = [os.path.join(tdir, f) for f in os.listdir(tdir) if f.endswith(".md")]
+        newest = max(files, key=os.path.getmtime) if files else None
+        mtime = int(os.path.getmtime(newest)) if newest else None
+    except OSError:
+        return None
+    if not newest:
+        return None
+    state, rest = parse_incremental(cache, newest, "transcript",
+                                    _transcript_init, _transcript_step)
+    # Finish on a copy: the open prompt and a final line without newline are
+    # not committed to the cache, as more may be appended to them.
+    st = json.loads(json.dumps(state))
+    if rest:
+        _transcript_step(st, rest.decode("utf-8", "replace"))
+    if st["user"] and not st["fence"]:
+        _transcript_flush(st)
+    return {
+        "agent": st["agent"],
+        "first_prompt": st["first"],
+        "last_prompt": st["last"],
+        "last_active": mtime,
+        "path": newest,
+    }
+
+
+def conversation(llm, transcript):
+    """The most recent recorded agent conversation, whichever source is newer.
+
+    Returns {topic, last_prompt, time, agent, path} or None. The topic is
+    what the conversation is about (transcript's first prompt, or Claude's
+    AI title); path is the transcript file when that is the source."""
+    cands = []
+    if transcript and transcript["last_active"]:
+        cands.append({
+            "topic": transcript["first_prompt"],
+            "last_prompt": transcript["last_prompt"],
+            "time": transcript["last_active"],
+            "agent": transcript["agent"],
+            "path": transcript["path"],
+        })
+    if llm["last_active"]:
+        cands.append({
+            "topic": llm["title"] or llm["last_prompt"],
+            "last_prompt": llm["last_prompt"],
+            "time": llm["last_active"],
+            "agent": "Claude",
+            "path": None,
+        })
+    if not cands:
+        return None
+    best = max(cands, key=lambda c: c["time"])
+    # A just-started or resumed session has no prompt yet: borrow the topic
+    # from the other source rather than showing nothing.
+    for c in cands:
+        best["topic"] = best["topic"] or c["topic"]
+        best["last_prompt"] = best["last_prompt"] or c["last_prompt"]
+    return best
+
+
+SESSION_TAIL = 4 << 20        # a fresh parse of a session starts this near the end
+
+
+def _session_init():
+    return {"title": None, "last_prompt": None, "role": None,
+            "stop": None, "text": None}
+
+
+def _session_step(st, raw):
+    raw = raw.strip()
+    if not raw:
+        return
+    try:
+        d = json.loads(raw)
+    except json.JSONDecodeError:
+        return
+    t = d.get("type")
+    if t == "ai-title" and d.get("aiTitle"):
+        st["title"] = d["aiTitle"]
+    elif t == "last-prompt" and d.get("lastPrompt"):
+        st["last_prompt"] = d["lastPrompt"]
+    elif t in ("user", "assistant"):
+        msg = d.get("message") or {}
+        st["role"] = msg.get("role")
+        st["stop"] = msg.get("stop_reason")
+        st["text"] = (_assistant_text(msg.get("content")) or None
+                      if st["role"] == "assistant" else None)
+
+
+def llm_status(repo, cache):
     """Resolve LLM-task activity for a repo via its realpath session dir.
 
     'waiting' means the newest session's last turn is an assistant message
-    that ended its turn — i.e. the ball is in the human's court."""
+    that ended its turn, i.e. the ball is in the human's court."""
     real = os.path.realpath(repo)
     session_dir = os.path.join(CLAUDE_PROJECTS, mangle(real))
-    if not os.path.isdir(session_dir):
-        return dict(EMPTY_LLM)
-
-    jsonl = [
-        os.path.join(session_dir, f)
-        for f in os.listdir(session_dir)
-        if f.endswith(".jsonl")
-    ]
-    if not jsonl:
-        return dict(EMPTY_LLM)
-
-    newest = max(jsonl, key=os.path.getmtime)
-    last_active = int(os.path.getmtime(newest))
-    title = last_prompt = None
-    last_msg = None
     try:
-        for raw in open(newest, errors="ignore"):
-            raw = raw.strip()
-            if not raw:
-                continue
-            try:
-                d = json.loads(raw)
-            except json.JSONDecodeError:
-                continue
-            t = d.get("type")
-            if t == "ai-title" and d.get("aiTitle"):
-                title = d["aiTitle"]
-            elif t == "last-prompt" and d.get("lastPrompt"):
-                last_prompt = d["lastPrompt"]
-            elif t in ("user", "assistant"):
-                last_msg = d.get("message", {})
+        jsonl = [os.path.join(session_dir, f)
+                 for f in os.listdir(session_dir) if f.endswith(".jsonl")]
+        newest = max(jsonl, key=os.path.getmtime) if jsonl else None
+        last_active = int(os.path.getmtime(newest)) if newest else None
     except OSError:
-        pass
+        return dict(EMPTY_LLM)
+    if not newest:
+        return dict(EMPTY_LLM)
 
-    last_role = last_msg.get("role") if last_msg else None
-    waiting = waiting_text = None
-    if (last_role == "assistant"
-            and last_msg.get("stop_reason") in ("end_turn", "stop_sequence")):
-        waiting = True
-        waiting_text = _assistant_text(last_msg.get("content")) or None
-    else:
-        waiting = False
+    # Only the last title / prompt / message matter, and they sit at the end,
+    # so a fresh parse starts near the tail; if that window lacks one of them
+    # (a very long last turn), parse the whole file once instead.
+    tail = lambda size: max(0, size - SESSION_TAIL)
+    st, _ = parse_incremental(cache, newest, "session",
+                              _session_init, _session_step, tail)
+    entry = cache["files"].get(newest, {})
+    if entry.get("from_tail") and not (st["title"] and st["last_prompt"] and st["role"]):
+        cache["files"].pop(newest, None)
+        st, _ = parse_incremental(cache, newest, "session",
+                                  _session_init, _session_step)
 
+    waiting = (st["role"] == "assistant"
+               and st["stop"] in ("end_turn", "stop_sequence"))
     return {
         "sessions": len(jsonl),
         "last_active": last_active,
-        "title": title,
-        "last_prompt": last_prompt,
-        "last_role": last_role,
+        "title": st["title"],
+        "last_prompt": st["last_prompt"],
+        "last_role": st["role"],
         "waiting": waiting,
-        "waiting_text": waiting_text,
+        "waiting_text": st["text"] if waiting else None,
     }
 
 
@@ -312,13 +526,16 @@ def attention(repo_info):
     return tags
 
 
+HOURGLASS = chr(0x23F3)
+
 STATUS_RANK = {"active": 0, "done": 1, "archived": 2}
 
 
 def build(roots, max_depth):
     now = int(time.time())
     state = load_state()
-    projects = []
+    cache = load_cache()
+    repos = []
     seen_repos = set()
     for root in roots:
         for repo in find_repos(root, max_depth):
@@ -326,40 +543,60 @@ def build(roots, max_depth):
             if real in seen_repos:
                 continue          # same repo reached via another root/symlink
             seen_repos.add(real)
-            g = git_status(repo)
-            llm = llm_status(repo)
-            entry = state.get(real, {})
+            repos.append((root, repo, real))
 
-            # "last touched" is the most recent of commit / LLM activity.
-            commit_t = g["commit"]["time"] if g["commit"] else None
-            touched = max([t for t in (commit_t, llm["last_active"]) if t], default=None)
-            idle_days = round((now - touched) / 86400, 1) if touched else None
+    def probe(item):
+        _root, repo, _real = item
+        return git_status(repo), llm_status(repo, cache), transcript_status(repo, cache)
 
-            info = {
-                "name": os.path.basename(repo),
-                "path": repo,
-                "realpath": real,
-                "root": root,
-                "git": g,
-                "llm": llm,
-                "idle_days": idle_days,
-                "staleness": staleness(idle_days),
-                "status": entry.get("status", "active"),
-                "note": entry.get("note", ""),
-                "since": entry.get("since"),
-            }
-            info["attention"] = attention(info)
-            projects.append(info)
+    # Repos are independent and mostly wait on git subprocesses: scan them
+    # concurrently.  Each touches its own cache entries, so sharing is safe.
+    with concurrent.futures.ThreadPoolExecutor(WORKERS) as pool:
+        probed = list(pool.map(probe, repos))
+    save_cache(cache)
 
-    # Default ordering: active first (done/archived sink), then anything with
-    # uncommitted/unpushed work floats up, stalest first — the "what needs me" view.
-    projects.sort(
-        key=lambda p: (
+    projects = []
+    for (root, repo, real), (g, llm, transcript) in zip(repos, probed):
+        entry = state.get(real, {})
+
+        # "last touched" is the most recent of commit / LLM activity.
+        commit_t = g["commit"]["time"] if g["commit"] else None
+        transcript_t = transcript["last_active"] if transcript else None
+        touched = max([t for t in (commit_t, llm["last_active"], transcript_t) if t],
+                      default=None)
+        idle_days = round((now - touched) / 86400, 1) if touched else None
+
+        info = {
+            "name": os.path.basename(repo),
+            "path": repo,
+            "realpath": real,
+            "root": root,
+            "git": g,
+            "llm": llm,
+            "transcript": transcript,
+            "conversation": conversation(llm, transcript),
+            "idle_days": idle_days,
+            "staleness": staleness(idle_days),
+            "status": entry.get("status", "active"),
+            "note": entry.get("note", ""),
+            "since": entry.get("since"),
+        }
+        info["attention"] = attention(info)
+        projects.append(info)
+
+    # Default ordering, built for context switching: active first
+    # (done/archived sink), then the most recent agent conversations, then
+    # projects with no conversation, those with unfinished work first.
+    def order(p):
+        conv = p["conversation"]
+        return (
             STATUS_RANK.get(p["status"], 0),
+            0 if conv else 1,
+            -(conv["time"] if conv else 0),
             0 if p["attention"] else 1,
             -(p["idle_days"] or 0),
         )
-    )
+    projects.sort(key=order)
     return {"generated": now, "roots": roots, "projects": projects}
 
 
@@ -377,6 +614,32 @@ def human_idle(days):
     if days < 60:
         return f"{int(days)}d"
     return f"{int(days / 30)}mo"
+
+
+def human_age(ts, now=None):
+    """Short age of Unix time TS: now, 12m, 3h, 5d, 2mo."""
+    secs = (now or time.time()) - ts
+    if secs < 60:
+        return "now"
+    if secs < 3600:
+        return f"{int(secs // 60)}m"
+    if secs < 86400:
+        return f"{int(secs // 3600)}h"
+    if secs < 60 * 86400:
+        return f"{int(secs // 86400)}d"
+    return f"{int(secs // (30 * 86400))}mo"
+
+
+def conversation_text(p, width=60):
+    """'<age> <topic>' for the text table; HOURGLASS marks a waiting agent."""
+    conv = p["conversation"]
+    if not conv:
+        return "-"
+    topic = " ".join((conv["topic"] or "").split())
+    if len(topic) > width:
+        topic = topic[: width - 3] + "..."
+    mark = HOURGLASS + " " if p["llm"]["waiting"] else ""
+    return f"{human_age(conv['time']):>4} {mark}{topic}"
 
 
 def render_text(doc, show_all=False):
@@ -403,10 +666,10 @@ def render_text(doc, show_all=False):
             dirty,
             ab or "-",
             human_idle(p["idle_days"]),
-            str(p["llm"]["sessions"]) if p["llm"]["sessions"] else "-",
             status,
+            conversation_text(p),
         ])
-    headers = ["PROJECT", "BRANCH", "DIRTY", "↑↓", "IDLE", "LLM", "STATUS"]
+    headers = ["PROJECT", "BRANCH", "DIRTY", "↑↓", "IDLE", "STATUS", "LAST CONVERSATION"]
     widths = [max(len(headers[i]), *(len(r[i]) for r in rows)) if rows else len(headers[i])
               for i in range(len(headers))]
     fmt = "  ".join("{:<" + str(w) + "}" for w in widths)
@@ -416,8 +679,8 @@ def render_text(doc, show_all=False):
         print(fmt.format(*r))
     if hidden:
         print(f"\n({hidden} completed/archived hidden — use --all to show)")
-    print("\nDIRTY mod+untracked?   ↑↓ ahead/behind upstream   LLM sessions (⏳ = "
-          "agent waiting for your reply)")
+    print("\nDIRTY mod+untracked?   ↑↓ ahead/behind upstream   LAST CONVERSATION age + "
+          "topic of the newest agent conversation (⏳ = agent waiting for your reply)")
     print("STATUS reply=agent waiting, uncommitted, unpushed, stash, stale; "
           "or DONE/ARCHIVED; ok=clean")
 

@@ -48,14 +48,34 @@ For each repo:
   (`~/.claude/projects/<mangled-realpath>/*.jsonl`): session count, last
   activity time, the AI-generated session title, and the last prompt.
   Symlinked repos resolve correctly (sessions are keyed by *real* path).
-- **Agent waiting for a reply** — whether the newest session's last turn is an
+- **Latest agent-shell transcript** (any agent): the newest
+  `.agent-shell/transcripts/*.md` in the repo, giving the agent name, the
+  first prompt (the conversation's topic), your last prompt, and its time.
+- **Agent waiting for a reply**: whether the newest session's last turn is an
   assistant message that ended its turn (the ball is in your court). The
   agent's final message is captured so you can see what it's waiting on. Shown
-  as `N⏳` in the LLM column and a `reply` attention tag.
+  as `⏳ resume` in the Agent column when no shell is open.
+
+In Emacs, the **Agent** column shows the *live* agent-shell state of each
+project and updates by itself: `⚠ perm` (blocked on a permission prompt),
+`● you` (agent finished, your move), `◌ busy`, `+N` more shells. Projects
+waiting on you float to the top. The **Context** column shows when you last
+exchanged with an agent there and what the conversation is about, so you can
+pick up where you left off.
 - **Attention tags** — `reply`, `uncommitted`, `unpushed`, `stash`, `stale`.
 
-Default ordering floats anything with unfinished work to the top, stalest
-first — the "what's rotting that I started" view.
+Scanning is fast (~0.2s for ~50 repos): repos are probed in parallel, and
+session files and transcripts (append-only, often tens of MB) are parsed
+incrementally, with the offset and parser state per file kept in
+`~/.cache/overmind/scan-cache.json`. Deleting that file is always safe. In
+Emacs the scan runs in the background, so the dashboard opens instantly.
+
+Default ordering is built for context switching: active projects by most
+recent agent conversation (the newest of the transcript and the Claude
+session), then projects without any conversation, those with unfinished work
+first. Completed/archived projects sink. In Emacs, projects where a live agent
+is waiting on you come before everything else, and live shell activity counts
+as recency.
 
 ## Updating all repos safely
 
@@ -152,18 +172,25 @@ Then `M-x overmind`. Keys in the dashboard:
 |-----|--------|
 | `?` | legend — explains every column, value, and key |
 | `g` | refresh (re-scan) |
-| `RET` / `o` | open project in Dired |
+| `RET` | **jump to the project's agent-shell** (pick if several; offers a new one if none) |
+| `o` | open project in Dired |
 | `m` | `magit-status` |
 | `t` | open a terminal in the project |
 | `l` | **start / resume an LLM task** in this project |
-| `v` | show last LLM title + prompt |
+| `v` | **see what the agent waits on and answer it**: a permission request (command, inputs) with `y` allow, `n` reject + interrupt, `!` always allow, `d` review the diff; otherwise where you left off (topic, your last prompt, the agent's last message) with `r` reply; `RET` goes to the shell |
+| (move) | the echo area shows what the row's agent waits on, or its last message |
+| `f` | toggle a details window that **follows the row at point** (same content as `v`, updates as you move) |
+| `y` / `!` | allow / always allow the pending permission of a `⚠` row directly (Context shows what it is) |
+| `r` | type a reply and send it to the project's agent without leaving the dashboard |
+| `TAB` | jump to the next project where an agent waits on you |
+| `T` | open the latest agent-shell transcript |
 | `c` | mark **completed** (prompts for a note) |
 | `x` | **archive** (prompts for a note) |
 | `u` | reactivate (clear completed/archived) |
 | `P` | safely pull+rebase all repos (`C-u P` = dry run) |
 | `W` | start web server (`C-u W` = export static HTML) |
 | `S` | toggle attention-only ↔ all active |
-| `w` | toggle showing only "agent waiting for a reply" |
+| `w` | toggle showing only projects where an agent is waiting on you |
 | `A` | toggle showing completed/archived |
 | click a column header | sort by it |
 

@@ -99,6 +99,9 @@ function esc(s){ return (s==null?"":String(s)).replace(/[&<>"]/g,
   c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])); }
 function idleStr(d){ if(d==null) return "never"; if(d<1) return "today";
   if(d<2) return "1d"; if(d<60) return Math.trunc(d)+"d"; return Math.trunc(d/30)+"mo"; }
+function ageStr(t){ const s=Date.now()/1000-t; if(s<60) return "now";
+  if(s<3600) return Math.trunc(s/60)+"m ago"; if(s<86400) return Math.trunc(s/3600)+"h ago";
+  if(s<60*86400) return Math.trunc(s/86400)+"d ago"; return Math.trunc(s/(30*86400))+"mo ago"; }
 
 function keep(p){
   const active = p.status === "active";
@@ -121,15 +124,15 @@ function card(p){
   if(g.stash) badges.push('<span class="b">stash '+g.stash+'</span>');
   if(!done && p.staleness==="stale") badges.push('<span class="b stale">stale</span>');
   const subj = g.commit ? g.commit.subject : "no commits";
+  // Where you left off: age + topic of the newest conversation, and what the
+  // agent said if it is waiting on you.
+  const c=p.conversation;
   let llm="";
-  if(l.sessions){
-    const n=l.sessions+" session"+(l.sessions>1?"s":"");
-    if(l.waiting && l.waiting_text)
-      llm='<div class="llm">⏳ waiting — <span class="q">'+esc(l.waiting_text.slice(0,180))+'</span></div>';
-    else if(l.title)
-      llm='<div class="llm">'+esc(n)+' · “'+esc(l.title)+'”</div>';
-    else
-      llm='<div class="llm">'+esc(n)+'</div>';
+  if(c){
+    llm='<div class="llm">'+esc(ageStr(c.time))+' · “'+esc((c.topic||"").slice(0,140))+'”'
+      +(l.waiting && l.waiting_text
+          ? '<br>⏳ <span class="q">'+esc(l.waiting_text.slice(0,180))+'</span>' : '')
+      +'</div>';
   }
   return '<div class="card '+cls+'">'
     +'<div class="r1"><span class="name">'+esc(p.name)+'</span>'

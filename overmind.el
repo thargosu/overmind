@@ -38,9 +38,14 @@
 ;; Usage:  M-x overmind
 ;;
 ;; Keys in the dashboard:
-;;   g    refresh            RET / o  open project in Dired
-;;   m    magit-status       l        start/resume an LLM task here
-;;   t    terminal here      v        view last LLM prompt/title
+;;   g    refresh            RET      jump to the project's agent-shell
+;;   o    open in Dired      l        start/resume an LLM task here
+;;   m    magit-status       v        see what the agent waits on, answer it
+;;   y    allow permission   !        always allow      r  reply to the agent
+;;   TAB  next project waiting on you     T  open the latest transcript
+;;   f    toggle a details window following the row at point
+;;   c    mark done          x        archive           u  reactivate
+;;   t    terminal here      w        only agents waiting on you
 ;;   S    toggle "attention-only" / "all" view
 ;;   q    quit
 
@@ -49,6 +54,15 @@
 (require 'tabulated-list)
 (require 'json)
 (require 'subr-x)
+(require 'map)
+(require 'seq)
+
+;; agent-shell is optional and loaded lazily; these are only called on
+;; live shells, which implies it is loaded.
+(declare-function agent-shell-insert "agent-shell")
+(declare-function agent-shell-interrupt "agent-shell")
+(declare-function agent-shell--send-permission-response "agent-shell")
+(declare-function agent-shell--make-diff-viewing-function "agent-shell")
 
 (defgroup overmind nil
   "Supervise git projects and LLM tasks."
@@ -95,6 +109,11 @@ Called with one argument, the project plist.  `default-directory' is
 already bound to the project path when it runs."
   :type 'function)
 
+(defcustom overmind-live-refresh-interval 3
+  "Seconds between checks of live agent-shell state, or nil to disable.
+The dashboard is only redrawn when it is visible and something changed."
+  :type '(choice (const :tag "Off" nil) number))
+
 (defcustom overmind-terminal-function
   (cond ((fboundp 'vterm) (lambda () (vterm)))
         ((fboundp 'eat) (lambda () (eat)))
@@ -119,6 +138,8 @@ already bound to the project path when it runs."
   "Face for completed/archived projects.")
 (defface overmind-waiting '((t :inherit success :weight bold))
   "Face for projects where an LLM agent is waiting for a reply.")
+(defface overmind-blocked '((t :inherit error :weight bold))
+  "Face for projects where an agent is waiting on a permission prompt.")
 
 (defvar-local overmind--attention-only nil
   "When non-nil, show only projects that need attention.")
@@ -134,23 +155,65 @@ already bound to the project path when it runs."
 
 ;; Data ----------------------------------------------------------------------
 
-(defun overmind--scan ()
-  "Run overmind-scan and return the parsed JSON document (a plist)."
+(defvar-local overmind--scan-process nil
+  "The running asynchronous overmind-scan process, if any.")
+
+(defun overmind--scan-args ()
+  "Command-line arguments for overmind-scan."
+  (append (list "--depth" (number-to-string overmind-depth))
+          (mapcan (lambda (r) (list "--root" (expand-file-name r)))
+                  overmind-extra-roots)))
+
+(defun overmind--parse-json ()
+  "Parse the JSON document in the current buffer into a plist."
+  (goto-char (point-min))
+  (if (fboundp 'json-parse-buffer)
+      (json-parse-buffer :object-type 'plist :array-type 'list
+                         :null-object nil :false-object :json-false)
+    (let ((json-object-type 'plist)
+          (json-array-type 'list)
+          (json-key-type 'keyword))
+      (json-read))))
+
+(defun overmind--scan-async (callback)
+  "Run overmind-scan in the background; call CALLBACK with the parsed doc.
+CALLBACK runs in the buffer that started the scan, if still live.  A
+scan already running for this buffer is cancelled: the newest wins."
   (unless (file-executable-p overmind-scan-program)
     (user-error "overmind-scan not found or not executable: %s"
                 overmind-scan-program))
-  (with-temp-buffer
-    (let* ((args (append (list "--depth" (number-to-string overmind-depth))
-                         (mapcan (lambda (r) (list "--root" (expand-file-name r)))
-                                 overmind-extra-roots)))
-           (code (apply #'call-process overmind-scan-program nil t nil args)))
-      (unless (eq code 0)
-        (error "overmind-scan failed (%s): %s" code (buffer-string)))
-      (goto-char (point-min))
-      (let ((json-object-type 'plist)
-            (json-array-type 'list)
-            (json-key-type 'keyword))
-        (json-read)))))
+  (when (process-live-p overmind--scan-process)
+    (delete-process overmind--scan-process))
+  (let* ((dash (current-buffer))
+         (out (generate-new-buffer " *overmind-scan*"))
+         (err (generate-new-buffer " *overmind-scan-err*"))
+         (proc
+          (make-process
+           :name "overmind-scan" :buffer out :stderr err :noquery t
+           :connection-type 'pipe
+           :command (cons overmind-scan-program (overmind--scan-args))
+           :sentinel
+           (lambda (proc _event)
+             (unless (process-live-p proc)
+               (unwind-protect
+                   (cond
+                    ;; Cancelled by a newer scan: drop silently.
+                    ((eq (process-status proc) 'signal) nil)
+                    ((not (zerop (process-exit-status proc)))
+                     (message "overmind-scan failed (%s): %s"
+                              (process-exit-status proc)
+                              (with-current-buffer err
+                                (string-trim (buffer-string)))))
+                    ((buffer-live-p dash)
+                     (let ((doc (with-current-buffer out (overmind--parse-json))))
+                       (with-current-buffer dash
+                         (funcall callback doc)))))
+                 (kill-buffer out)
+                 (when (buffer-live-p err) (kill-buffer err))))))))
+    ;; The stderr pipe gets its own process; it must not query on exit either.
+    (when-let* ((errproc (get-buffer-process err)))
+      (set-process-query-on-exit-flag errproc nil))
+    (setq overmind--scan-process proc)))
 
 (defun overmind--idle-string (days)
   "Human-readable idle time from DAYS (a number or nil)."
@@ -168,23 +231,113 @@ already bound to the project path when it runs."
     ("stale" 'overmind-stale)
     (_ 'default)))
 
-(defun overmind--row (p)
-  "Build a tabulated-list entry (ID . VECTOR) from project plist P."
+(defun overmind--age-string (time)
+  "Short age of TIME (a Lisp timestamp or Unix seconds), or nil."
+  (when time
+    (let ((secs (float-time (time-subtract nil time))))
+      (cond ((< secs 60) "now")
+            ((< secs 3600) (format "%dm" (/ secs 60)))
+            ((< secs 86400) (format "%dh" (/ secs 3600)))
+            ((< secs (* 60 86400)) (format "%dd" (/ secs 86400)))
+            (t (format "%dmo" (/ secs (* 30 86400))))))))
+
+(defun overmind--one-line (s)
+  "Collapse whitespace in S to a single line, or nil if S is empty."
+  (when (and (stringp s) (not (string-empty-p (string-trim s))))
+    (replace-regexp-in-string "[ \t\n\r]+" " " (string-trim s))))
+
+(defun overmind--live (p)
+  "Live agent-shell info for project P, or nil when no shell is open.
+Returns a plist: :shells (lead first), :state of the lead shell
+\(`blocked', `ready', `busy' or nil), :title and :time of the lead shell."
+  (when-let* ((shells (overmind--project-shells p)))
+    (let ((lead (car shells)))
+      (list :shells shells
+            :state (overmind--shell-state lead)
+            :title (overmind--shell-title lead)
+            :time (overmind--shell-time lead)))))
+
+(defun overmind--disk-waiting-p (p)
+  "Non-nil when P's newest recorded Claude session ended on your turn."
+  (eq (plist-get (plist-get p :llm) :waiting) t))
+
+(defun overmind--wants-you-p (p live)
+  "Non-nil when an agent in project P is waiting on you.
+LIVE is P's `overmind--live' info.  Live shells take precedence over the
+on-disk session record."
+  (if live
+      (memq (plist-get live :state) '(blocked ready))
+    (overmind--disk-waiting-p p)))
+
+(defun overmind--agent-cell (p live done)
+  "The Agent column for project P with LIVE info; DONE dims it."
+  (let* ((state (plist-get live :state))
+         (more (1- (length (plist-get live :shells))))
+         (label
+          (cond (live (concat (pcase state
+                                ('blocked "⚠ perm")
+                                ('ready "● you")
+                                ('busy "◌ busy")
+                                (_ "● open"))
+                              (if (> more 0) (format " +%d" more) "")))
+                ((overmind--disk-waiting-p p) "⏳ resume")
+                (t "-"))))
+    (propertize label 'face
+                (cond ((eq state 'blocked) 'overmind-blocked)
+                      ((eq state 'ready) 'overmind-waiting)
+                      (live 'overmind-llm)
+                      (done 'overmind-done)
+                      ((overmind--disk-waiting-p p) 'overmind-warm)
+                      (t 'overmind-done)))))
+
+(defun overmind--recorded (p)
+  "The most recent recorded conversation for project P, or nil.
+The scanner picks whichever is newer of the agent-shell transcript (any
+agent) and the Claude Code session store.  Returns a plist with :topic
+\(what the conversation is about), :last (your last prompt), :time (Unix
+seconds) and :path (the transcript file, when that is the source)."
+  (when-let* ((conv (plist-get p :conversation)))
+    (list :topic (overmind--one-line (plist-get conv :topic))
+          :last (overmind--one-line (plist-get conv :last_prompt))
+          :time (plist-get conv :time)
+          :path (plist-get conv :path))))
+
+(defun overmind--context-cell (p live done)
+  "The Context column for P: age and topic of the latest conversation.
+Prefers the live shell's title and activity time, falling back to the
+newest recorded conversation."
+  (let* ((rec (overmind--recorded p))
+         (q (and (eq (plist-get live :state) 'blocked)
+                 (overmind--question-summary (car (plist-get live :shells)))))
+         (title (or q
+                    (overmind--one-line (plist-get live :title))
+                    (plist-get rec :topic)))
+         (age (overmind--age-string
+               (or (plist-get live :time) (plist-get rec :time)))))
+    (if (not title)
+        (propertize "-" 'face 'overmind-done)
+      (concat (propertize (format "%4s " (or age "")) 'face 'shadow)
+              (propertize (truncate-string-to-width title 80 nil nil "…")
+                          'face (cond (q 'overmind-blocked)
+                                      (done 'overmind-done)
+                                      (t 'default)))))))
+
+(defun overmind--row (p live)
+  "Build a tabulated-list entry (ID . VECTOR) from project plist P.
+LIVE is P's `overmind--live' info."
   (let* ((git (plist-get p :git))
-         (llm (plist-get p :llm))
          (dirty (plist-get git :dirty))
          (untracked (plist-get git :untracked))
          (ahead (plist-get git :ahead))
          (behind (plist-get git :behind))
          (idle (plist-get p :idle_days))
          (staleness (plist-get p :staleness))
-         (attention (plist-get p :attention))
+         ;; Agent state has its own column now; keep Status about git.
+         (attention (remove "reply" (plist-get p :attention)))
          (dirty-str (if (or (> dirty 0) (> untracked 0))
                         (format "%d+%d?" dirty untracked) "-"))
          (ab (concat (when (> ahead 0) (format "↑%d" ahead))
                      (when (> behind 0) (format "↓%d" behind))))
-         (sessions (plist-get llm :sessions))
-         (waiting (eq (plist-get llm :waiting) t))
          (status (plist-get p :status))
          (note (plist-get p :note))
          (done (not (string= status "active")))
@@ -200,6 +353,7 @@ already bound to the project path when it runs."
     (list p
           (vector
            (propertize (plist-get p :name) 'face name-face)
+           (overmind--agent-cell p live done)
            (or (plist-get git :branch) "?")
            (propertize dirty-str 'face (if (or done (string= dirty-str "-"))
                                            'overmind-done 'overmind-dirty))
@@ -207,48 +361,150 @@ already bound to the project path when it runs."
                        'face (if (or done (string-empty-p ab)) 'overmind-done 'overmind-dirty))
            (propertize (overmind--idle-string idle)
                        'face (if done 'overmind-done (overmind--staleness-face staleness)))
-           (propertize (cond ((and waiting (not done))
-                              (concat (number-to-string sessions) "⏳"))
-                             ((> sessions 0) (number-to-string sessions))
-                             (t "-"))
-                       'face (cond ((and waiting (not done)) 'overmind-waiting)
-                                   (done 'overmind-done)
-                                   ((> sessions 0) 'overmind-llm)
-                                   (t 'default)))
-           status-cell))))
+           status-cell
+           (overmind--context-cell p live done)))))
 
-(defun overmind--refresh ()
-  "Repopulate the dashboard from a fresh scan."
-  (let* ((doc (overmind--scan))
-         (projects (plist-get doc :projects)))
-    (setq overmind--generated (plist-get doc :generated))
-    (let ((shown (seq-filter
-                  (lambda (p)
-                    (let ((active (string= (plist-get p :status) "active")))
-                      (and (or active overmind--show-archived)
-                           (or (not overmind--attention-only)
-                               (plist-get p :attention))
-                           (or (not overmind--waiting-only)
-                               (eq (plist-get (plist-get p :llm) :waiting) t)))))
-                  projects)))
-      (setq tabulated-list-entries (mapcar #'overmind--row shown))
-      (tabulated-list-print t)
-      (overmind--update-summary (length shown) (length projects)))))
+(defvar-local overmind--projects nil
+  "Projects from the last scan (list of plists).")
+
+(defvar-local overmind--live-signature nil
+  "Live agent-shell state the dashboard was last drawn with.")
+
+(defun overmind--live-rank (live)
+  "Sort rank from LIVE info: shells needing you first, others keep order."
+  (pcase (plist-get live :state)
+    ('blocked 0)
+    ('ready 1)
+    (_ 2)))
+
+(defun overmind--sort-key (p live)
+  "Sort key for project P with LIVE info; compared by `overmind--key<'.
+Agents waiting on you first, then active projects by most recent
+conversation (live shell activity counts), then projects without one in
+the scanner's order; completed/archived projects sink."
+  (let* ((rec-time (plist-get (overmind--recorded p) :time))
+         (live-time (and (plist-get live :time)
+                         (float-time (plist-get live :time))))
+         (time (if (and rec-time live-time) (max rec-time live-time)
+                 (or live-time rec-time))))
+    (list (overmind--live-rank live)
+          (if (string= (plist-get p :status) "active") 0 1)
+          (if time 0 1)
+          (- (or time 0)))))
+
+(defun overmind--key< (a b)
+  "Lexicographic < on lists of numbers A and B."
+  (cond ((null a) nil)
+        ((< (car a) (car b)) t)
+        ((> (car a) (car b)) nil)
+        (t (overmind--key< (cdr a) (cdr b)))))
+
+(defun overmind--render ()
+  "Redraw the dashboard from the cached scan and live agent-shell state."
+  (let* ((rows
+          (delq nil
+                (mapcar
+                 (lambda (p)
+                   (let* ((live (overmind--live p))
+                          (active (string= (plist-get p :status) "active"))
+                          (wants (overmind--wants-you-p p live)))
+                     (when (and (or active overmind--show-archived live)
+                                (or (not overmind--attention-only)
+                                    wants
+                                    (remove "reply" (plist-get p :attention)))
+                                (or (not overmind--waiting-only) wants))
+                       (cons (overmind--sort-key p live) (overmind--row p live)))))
+                 overmind--projects)))
+         ;; `sort' is stable: ties keep the scanner's order.
+         (rows (sort rows (lambda (a b) (overmind--key< (car a) (car b))))))
+    (setq tabulated-list-entries (mapcar #'cdr rows))
+    (setq overmind--live-signature (overmind--live-signature))
+    (tabulated-list-print t)
+    (overmind--update-summary (length rows) (length overmind--projects))
+    (overmind--follow-update t)))
+
+(defun overmind--refresh (&optional then)
+  "Re-scan the projects in the background, then redraw the dashboard.
+The current data stays on screen meanwhile.  THEN, if non-nil, is called
+with no arguments after the redraw."
+  (overmind--scan-async
+   (lambda (doc)
+     (setq overmind--generated (plist-get doc :generated))
+     (setq overmind--projects (plist-get doc :projects))
+     (overmind--render)
+     (when then (funcall then))))
+  (overmind--update-summary))
+
+;; Live agent-shell state ------------------------------------------------------
+
+(defun overmind--shell-state (buf)
+  "Status of agent-shell BUF: `blocked', `ready', `busy', or nil."
+  (and (fboundp 'agent-shell-status)
+       (ignore-errors (agent-shell-status :shell-buffer buf))))
+
+(defun overmind--shell-title (buf)
+  "Session title of agent-shell BUF (the agent's title or first prompt)."
+  (ignore-errors
+    (alist-get :title
+               (alist-get :session (buffer-local-value 'agent-shell--state buf)))))
+
+(defun overmind--shell-time (buf)
+  "Time of the latest prompt or agent message in agent-shell BUF."
+  (and (fboundp 'agent-shell-last-activity-time)
+       (ignore-errors (agent-shell-last-activity-time :shell-buffer buf))))
+
+(defun overmind--live-signature ()
+  "Snapshot of everything live that the dashboard displays."
+  (cons (format-time-string "%H:%M")   ; ages in the Context column
+        (when (fboundp 'agent-shell-buffers)
+          (mapcar (lambda (b)
+                    (list b (buffer-local-value 'default-directory b)
+                          (overmind--shell-state b) (overmind--shell-title b)
+                          (overmind--question-summary b)))
+                  (agent-shell-buffers)))))
+
+(defvar overmind--timer nil
+  "Timer redrawing the dashboard when live agent-shell state changes.")
+
+(defun overmind--tick ()
+  "Redraw a visible dashboard whose live agent state has changed."
+  (let ((buf (get-buffer "*overmind*")))
+    (if (not (buffer-live-p buf))
+        (progn (cancel-timer overmind--timer) (setq overmind--timer nil))
+      (when (get-buffer-window buf 'visible)
+        (with-current-buffer buf
+          (unless (equal (overmind--live-signature) overmind--live-signature)
+            (overmind--render)))))))
+
+(defun overmind--start-timer ()
+  "Start the live redraw timer unless it runs already or is disabled."
+  (when (and overmind-live-refresh-interval (not overmind--timer))
+    (setq overmind--timer (run-with-timer overmind-live-refresh-interval
+                                          overmind-live-refresh-interval
+                                          #'overmind--tick))))
 
 (defvar-local overmind--summary ""
   "Status summary shown in the mode line (counts, filters, update time).")
 
-(defun overmind--update-summary (shown total)
-  "Refresh the mode-line summary; the header line keeps the column titles."
+(defvar-local overmind--counts '(0 . 0)
+  "(SHOWN . TOTAL) project counts of the last redraw.")
+
+(defun overmind--update-summary (&optional shown total)
+  "Refresh the mode-line summary; the header line keeps the column titles.
+SHOWN and TOTAL default to the counts of the last redraw."
+  (if shown
+      (setq overmind--counts (cons shown total))
+    (setq shown (car overmind--counts) total (cdr overmind--counts)))
   (setq overmind--summary
-        (format "%d/%d%s%s%s · %s"
+        (format "%d/%d%s%s%s · %s%s"
                 shown total
                 (if overmind--attention-only " [attention]" "")
                 (if overmind--waiting-only " [waiting]" "")
                 (if overmind--show-archived " [+archived]" "")
                 (if overmind--generated
                     (format-time-string "%H:%M:%S" overmind--generated)
-                  "?")))
+                  "?")
+                (if (process-live-p overmind--scan-process) " · scanning…" "")))
   (force-mode-line-update))
 
 ;; Current-row accessors -----------------------------------------------------
@@ -292,6 +548,395 @@ project so an LLM can be started there.  PROJECT is the project plist."
     (message "agent-shell not found; opened a terminal in %s — run your LLM there"
              (plist-get project :path)))))
 
+(defun overmind--project-shells (project)
+  "Return live agent-shell buffers running in PROJECT.
+Shells waiting on you come first, then the most recently used.
+A shell matches when its working directory is the project root or lies
+inside it (symlinks resolved on both sides)."
+  (when (fboundp 'agent-shell-buffers)
+    (let ((root (file-name-as-directory
+                 (file-truename (or (plist-get project :realpath)
+                                    (plist-get project :path))))))
+      (sort (seq-filter
+             (lambda (buf)
+               (let ((cwd (buffer-local-value 'default-directory buf)))
+                 (and cwd
+                      (string-prefix-p root (file-name-as-directory
+                                             (file-truename cwd))))))
+             (agent-shell-buffers))
+            ;; Stable: shells needing you first, then most recently used.
+            (lambda (a b)
+              (< (overmind--live-rank (list :state (overmind--shell-state a)))
+                 (overmind--live-rank (list :state (overmind--shell-state b)))))))))
+
+(defun overmind--shell-label (buf)
+  "Completion label for agent-shell buffer BUF: name, status, age, title."
+  (let ((status (overmind--shell-state buf))
+        (age (overmind--age-string (overmind--shell-time buf)))
+        (title (overmind--one-line (overmind--shell-title buf))))
+    (concat (buffer-name buf)
+            (if status (format "  [%s]" status) "")
+            (if age (format "  %s" age) "")
+            (if title (format "  %s" (truncate-string-to-width title 60 nil nil "…"))
+              ""))))
+
+(defun overmind-visit ()
+  "Jump to the agent discussion running in the project under point.
+With several live shells, pick one (those waiting on you first).  With
+none, offer to start a new agent-shell there."
+  (interactive)
+  (let* ((project (overmind--current))
+         (name (plist-get project :name))
+         (shells (overmind--project-shells project)))
+    (cond
+     ((null shells)
+      (if (y-or-n-p (format "No agent running in %s.  Start a new agent-shell? "
+                            name))
+          (let ((default-directory (file-name-as-directory
+                                    (plist-get project :path))))
+            (if (fboundp 'agent-shell)
+                (agent-shell '(4))
+              (user-error "agent-shell is not installed")))
+        (message "No agent started for %s" name)))
+     ((null (cdr shells))
+      (pop-to-buffer-same-window (car shells)))
+     (t
+      (let* ((choices (mapcar (lambda (b) (cons (overmind--shell-label b) b))
+                              shells))
+             (pick (completing-read
+                    (format "Agent shell in %s: " name)
+                    (lambda (string pred action)
+                      (if (eq action 'metadata)
+                          '(metadata (display-sort-function . identity))
+                        (complete-with-action action (mapcar #'car choices)
+                                              string pred)))
+                    nil t nil nil (caar choices))))
+        (pop-to-buffer-same-window (cdr (assoc pick choices))))))))
+
+;; Questions: permissions, forms, and agents waiting on your reply -----------
+
+(defun overmind--shell-agent-state (buf)
+  "The agent-shell state alist of BUF, or nil."
+  (ignore-errors (buffer-local-value 'agent-shell--state buf)))
+
+(defun overmind--pending-permission (buf)
+  "Oldest pending permission request in shell BUF, as (ID . TOOL-CALL)."
+  (car (last (seq-filter (lambda (entry)
+                           (map-elt (cdr entry) :permission-request-id))
+                         (map-elt (overmind--shell-agent-state buf) :tool-calls)))))
+
+(defun overmind--pending-form (buf)
+  "A form (elicitation) in shell BUF still waiting for an answer, or nil."
+  (cdr (seq-find (lambda (entry) (eq (map-elt (cdr entry) :status) 'pending))
+                 (map-elt (overmind--shell-agent-state buf) :elicitations))))
+
+(defun overmind--question-summary (buf)
+  "One line describing what shell BUF is blocked on, or nil."
+  (cond ((overmind--pending-permission buf)
+         (let ((tc (cdr (overmind--pending-permission buf))))
+           (concat "⚠ " (or (overmind--one-line (map-elt tc :title))
+                            (map-elt tc :kind) "permission"))))
+        ((overmind--pending-form buf)
+         (concat "? " (or (overmind--one-line
+                           (map-elt (overmind--pending-form buf) :message))
+                          "the agent asks you something")))))
+
+(defun overmind--transcript-file (buf project)
+  "Transcript file of shell BUF, else PROJECT's newest one."
+  (let ((f (ignore-errors (buffer-local-value 'agent-shell--transcript-file buf))))
+    (if (and f (file-readable-p f))
+        f
+      (plist-get (plist-get project :transcript) :path))))
+
+(defun overmind--last-agent-message (file)
+  "The agent's last message in transcript FILE, or nil.
+Reads only the end of the file."
+  (when (and file (file-readable-p file))
+    (with-temp-buffer
+      (let* ((size (file-attribute-size (file-attributes file))))
+        (insert-file-contents file nil (max 0 (- size 200000)) size)
+        (goto-char (point-max))
+        (when (re-search-backward "^## Agent (" nil t)
+          (forward-line 1)
+          (let ((start (point)))
+            (string-trim
+             (buffer-substring-no-properties
+              start (if (re-search-forward "^## \\|^### Tool Call" nil t)
+                        (match-beginning 0)
+                      (point-max))))))))))
+
+(defun overmind--question (project)
+  "The most urgent question from an agent in PROJECT, or nil.
+A plist with :type (`permission', `form' or `reply'), :buffer, and
+:tool-call (ID . DATA), :form or :file depending on the type."
+  (seq-some
+   (lambda (buf)
+     (pcase (overmind--shell-state buf)
+       ('blocked
+        (cond ((overmind--pending-permission buf)
+               (list :type 'permission :buffer buf
+                     :tool-call (overmind--pending-permission buf)))
+              ((overmind--pending-form buf)
+               (list :type 'form :buffer buf :form (overmind--pending-form buf)))))
+       ('ready
+        (list :type 'reply :buffer buf
+              :file (overmind--transcript-file buf project)))))
+   (overmind--project-shells project)))
+
+(defun overmind--format-value (v)
+  "Readable text for a tool-call input value V."
+  (cond ((stringp v) v)
+        ((null v) "")
+        (t (string-trim (pp-to-string v)))))
+
+(defun overmind--clip-lines (text n)
+  "TEXT limited to its first N lines."
+  (let ((lines (split-string text "\n")))
+    (if (<= (length lines) n)
+        text
+      (concat (string-join (seq-take lines n) "\n")
+              (format "\n… (%d more lines)" (- (length lines) n))))))
+
+(defconst overmind--details-buffer "*overmind-question*"
+  "Buffer showing the question or last exchange of a project.")
+
+(defvar overmind--follow nil
+  "Non-nil when the details window follows the row at point.")
+
+(defun overmind--insert-details (project q)
+  "Insert, in the current buffer, what PROJECT's agent waits on (Q).
+With Q nil, insert where you left off: live shells, topic, your last
+prompt and the agent's last message from the transcript."
+  (let ((shell (plist-get q :buffer)))
+    (insert (propertize (format "%s%s\n\n" (plist-get project :name)
+                                (if shell (format "  ·  %s" (buffer-name shell)) ""))
+                        'face 'shadow))
+    (pcase (plist-get q :type)
+      ('permission
+       (let ((tc (cdr (plist-get q :tool-call))))
+         (insert (propertize "⚠ Permission requested" 'face 'overmind-blocked)
+                 (propertize "   y allow · n reject · ! always · d diff · v act\n\n"
+                             'face 'shadow))
+         (insert (propertize (or (map-elt tc :title) "(untitled tool call)")
+                             'face 'bold)
+                 (if (map-elt tc :kind) (format "   [%s]" (map-elt tc :kind)) "")
+                 "\n\n")
+         (map-do (lambda (k v)
+                   (insert (propertize (format "%s:" k) 'face 'font-lock-keyword-face)
+                           "\n"
+                           (overmind--clip-lines (overmind--format-value v) 40)
+                           "\n\n"))
+                 (map-elt tc :raw-input))
+         (when (map-elt tc :diffs)
+           (insert (propertize "A diff is attached: press d in the v panel to review it.\n"
+                               'face 'shadow)))))
+      ('form
+       (insert (propertize "? The agent asks you\n\n" 'face 'overmind-blocked)
+               (or (map-elt (plist-get q :form) :message) "(form)")
+               "\n\n"
+               (propertize "Forms are answered in the shell (RET).\n" 'face 'shadow)))
+      (_
+       (let* ((live (overmind--live project))
+              (rec (overmind--recorded project))
+              (topic (or (overmind--one-line (plist-get live :title))
+                         (plist-get rec :topic)))
+              (last (plist-get rec :last))
+              (file (if shell
+                        (overmind--transcript-file shell project)
+                      (plist-get (plist-get project :transcript) :path)))
+              (msg (overmind--last-agent-message file))
+              (age (overmind--age-string
+                    (or (plist-get live :time) (plist-get rec :time)))))
+         (insert
+          (cond ((eq (plist-get q :type) 'reply)
+                 (concat (propertize "● Your move" 'face 'overmind-waiting)
+                         (propertize "   r reply · RET go to shell\n" 'face 'shadow)))
+                (live (propertize
+                       (format "◌ %d shell(s) open: %s\n"
+                               (length (plist-get live :shells))
+                               (mapconcat (lambda (b) (format "%s" (overmind--shell-state b)))
+                                          (plist-get live :shells) ", "))
+                       'face 'overmind-llm))
+                ((overmind--disk-waiting-p project)
+                 (concat (propertize "⏳ No shell open; the last session ended on your turn"
+                                     'face 'overmind-warm)
+                         (propertize "   RET resume\n" 'face 'shadow)))
+                (rec (propertize "No shell open\n" 'face 'shadow))
+                (t (propertize "No agent conversation recorded\n" 'face 'shadow))))
+         (when topic
+           (insert "\n" (propertize "Topic: " 'face 'bold) topic
+                   (if age (propertize (format "  (%s)" age) 'face 'shadow) "") "\n"))
+         (when (and last (not (equal last topic)))
+           (insert (propertize "You last said: " 'face 'bold) last "\n"))
+         (when msg
+           (insert "\n" (propertize "Agent's last message\n" 'face 'bold)
+                   (overmind--clip-lines msg 60) "\n")))))))
+
+(defun overmind--details (project q)
+  "Fill and return the details buffer for PROJECT and question Q."
+  (with-current-buffer (get-buffer-create overmind--details-buffer)
+    (let ((inhibit-read-only t))
+      (erase-buffer)
+      (unless (derived-mode-p 'special-mode) (special-mode))
+      (setq-local truncate-lines nil)
+      (overmind--insert-details project q)
+      ;; Normalize the tail: some breathing room below the last line,
+      ;; so the panel doesn't end flush against the prompt.
+      (goto-char (point-max))
+      (skip-chars-backward "\n")
+      (delete-region (point) (point-max))
+      (insert "\n\n\n")
+      (goto-char (point-min)))
+    (current-buffer)))
+
+(defun overmind--display-details (buf)
+  "Show details BUF in a bottom side window, without selecting it."
+  (let ((win (display-buffer buf '((display-buffer-in-side-window)
+                                   (side . bottom)
+                                   (window-height . fit-window-to-buffer)))))
+    (when win
+      (fit-window-to-buffer win (floor (* 0.4 (frame-height))) 6)
+      (set-window-point win (with-current-buffer buf (point-min))))
+    win))
+
+(defun overmind--show-question (project q)
+  "Display what PROJECT's agent waits on (Q) and return the buffer."
+  (let ((buf (overmind--details project q)))
+    (overmind--display-details buf)
+    buf))
+
+(defun overmind--respond-permission (shell tool-call kind)
+  "Answer TOOL-CALL (ID . DATA) in SHELL with the option of KIND.
+KIND is an ACP option kind such as \"allow_once\".  Rejecting also
+interrupts the turn, as agent-shell's own reject button does."
+  (let* ((state (overmind--shell-agent-state shell))
+         (data (cdr tool-call))
+         (action (seq-find (lambda (a) (equal (map-elt a :kind) kind))
+                           (map-elt data :permission-actions))))
+    (unless action
+      (user-error "This request offers no %s option" kind))
+    (unless (fboundp 'agent-shell--send-permission-response)
+      (user-error "This agent-shell version can't be answered from overmind"))
+    (with-current-buffer shell
+      (agent-shell--send-permission-response
+       :client (map-elt state :client)
+       :request-id (map-elt data :permission-request-id)
+       :option-id (map-elt action :option-id)
+       :state state
+       :tool-call-id (car tool-call))
+      (when (equal kind "reject_once")
+        (agent-shell-interrupt t)))
+    (message "%s: %s, %s" (buffer-name shell) (map-elt action :option)
+             (or (overmind--one-line (map-elt data :title)) "tool call"))))
+
+(defun overmind--view-diff (shell tool-call)
+  "Open agent-shell's diff review for TOOL-CALL in SHELL."
+  (let* ((state (overmind--shell-agent-state shell))
+         (data (cdr tool-call)))
+    (with-current-buffer shell
+      (call-interactively
+       (agent-shell--make-diff-viewing-function
+        :diffs (map-elt data :diffs)
+        :actions (map-elt data :permission-actions)
+        :client (map-elt state :client)
+        :request-id (map-elt data :permission-request-id)
+        :state state
+        :tool-call-id (car tool-call))))))
+
+(defun overmind-reply (&optional project shell)
+  "Type a reply and send it to the agent in PROJECT's SHELL.
+Interactively, use the project under point and its first live shell."
+  (interactive)
+  (let* ((project (or project (overmind--current)))
+         (shell (or shell (car (overmind--project-shells project))
+                    (user-error "No live agent shell in %s"
+                                (plist-get project :name))))
+         (text (read-string (format "Reply to %s: " (buffer-name shell)))))
+    (when (string-empty-p (string-trim text))
+      (user-error "Empty reply"))
+    (agent-shell-insert :text text :submit t :no-focus t :shell-buffer shell)
+    (message "Sent to %s" (buffer-name shell))))
+
+(defun overmind-view ()
+  "Show what the agent in the project under point waits on, and act.
+A permission request can be answered with y (allow), n (reject and
+interrupt) or ! (always allow), and d reviews its diff.  An agent waiting
+for your reply can be answered with r.  RET goes to the agent shell (or
+offers to start one).  With nothing pending, show where you left off."
+  (interactive)
+  (let* ((project (overmind--current))
+         (q (overmind--question project))
+         (shell (plist-get q :buffer))
+         (tc (plist-get q :tool-call))
+         (choices
+          (append
+           (when (eq (plist-get q :type) 'permission)
+             (append '((?y "allow") (?n "reject") (?! "always allow"))
+                     (when (map-elt (cdr tc) :diffs) '((?d "diff")))))
+           (when (overmind--project-shells project) '((?r "reply")))
+           '((?\r "go to shell") (?q "quit"))))
+         (qbuf (overmind--show-question project q))
+         (key (unwind-protect
+                  (car (read-multiple-choice
+                        (format "%s" (plist-get project :name)) choices))
+                (unless overmind--follow
+                  (when-let* ((win (get-buffer-window qbuf)))
+                    (delete-window win))))))
+    (pcase key
+      (?y (overmind--respond-permission shell tc "allow_once"))
+      (?n (overmind--respond-permission shell tc "reject_once"))
+      (?! (overmind--respond-permission shell tc "allow_always"))
+      (?d (overmind--view-diff shell tc))
+      (?r (overmind-reply project shell))
+      (?\r (overmind-visit)))
+    (when (derived-mode-p 'overmind-mode)
+      (overmind--render))))
+
+(defun overmind--permission-at-point ()
+  "(SHELL . TOOL-CALL) of the project under point's pending permission."
+  (let* ((project (overmind--current))
+         (q (overmind--question project)))
+    (unless (eq (plist-get q :type) 'permission)
+      (user-error "No permission request pending in %s" (plist-get project :name)))
+    (cons (plist-get q :buffer) (plist-get q :tool-call))))
+
+(defun overmind-allow ()
+  "Allow, once, the pending permission request of the project under point."
+  (interactive)
+  (pcase-let ((`(,shell . ,tc) (overmind--permission-at-point)))
+    (overmind--respond-permission shell tc "allow_once")
+    (overmind--render)))
+
+(defun overmind-allow-always ()
+  "Always allow the pending permission request of the project under point."
+  (interactive)
+  (pcase-let ((`(,shell . ,tc) (overmind--permission-at-point)))
+    (overmind--respond-permission shell tc "allow_always")
+    (overmind--render)))
+
+(defun overmind-next-question ()
+  "Move to the next project where an agent is waiting on you (wraps)."
+  (interactive)
+  (let ((start (line-number-at-pos))
+        found)
+    (save-excursion
+      (forward-line 1)
+      (while (and (not found) (not (eobp)))
+        (when-let* ((p (tabulated-list-get-id)))
+          (when (memq (plist-get (overmind--live p) :state) '(blocked ready))
+            (setq found (point))))
+        (forward-line 1))
+      (unless found
+        (goto-char (point-min))
+        (while (and (not found) (< (line-number-at-pos) start))
+          (when-let* ((p (tabulated-list-get-id)))
+            (when (memq (plist-get (overmind--live p) :state) '(blocked ready))
+              (setq found (point))))
+          (forward-line 1))))
+    (if found
+        (goto-char found)
+      (message "No agent is waiting on you"))))
+
 (defun overmind-llm ()
   "Start or resume an LLM task in the project under point."
   (interactive)
@@ -299,45 +944,108 @@ project so an LLM can be started there.  PROJECT is the project plist."
          (default-directory (file-name-as-directory (plist-get project :path))))
     (funcall overmind-llm-function project)))
 
-(defun overmind-view-llm ()
-  "Show the last LLM title, and either what the agent is waiting on or the
-last prompt, for the project under point."
+;; Transcript ---------------------------------------------------------------
+
+(defun overmind-transcript ()
+  "Open the newest agent-shell transcript of the project under point."
   (interactive)
-  (let* ((p (overmind--current))
-         (llm (plist-get p :llm))
-         (title (plist-get llm :title))
-         (prompt (plist-get llm :last_prompt))
-         (waiting (eq (plist-get llm :waiting) t))
-         (wtext (plist-get llm :waiting_text))
-         (n (plist-get llm :sessions)))
-    (if (and (zerop (or n 0)) (not prompt))
-        (message "No LLM sessions recorded for %s" (plist-get p :name))
-      (message "[%s] %s session(s)%s\n%s%s"
-               (plist-get p :name) n
-               (if waiting "  — agent waiting for your reply" "")
-               (if title (format "“%s”\n" title) "")
-               (cond
-                ((and waiting wtext) (format "agent: %s" wtext))
-                (prompt (format "last prompt: %s" prompt))
-                (t ""))))))
+  (let ((path (plist-get (plist-get (overmind--current) :transcript) :path)))
+    (if (and path (file-readable-p path))
+        (progn (find-file path) (goto-char (point-max)))
+      (user-error "No agent-shell transcript in this project"))))
+
+;; Row at point: echo-area hint and follow preview ---------------------------
+
+(defun overmind--first-line (text)
+  "First non-blank line of TEXT, without markdown emphasis."
+  (when text
+    (when-let* ((line (seq-find (lambda (l) (not (string-blank-p l)))
+                                (split-string text "\n"))))
+      (replace-regexp-in-string "\\*\\*\\|`" "" (string-trim line)))))
+
+(defun overmind--row-hint (project)
+  "One line saying what PROJECT's agent waits on, or where you left off."
+  (let* ((q (overmind--question project))
+         (rec (overmind--recorded project)))
+    (pcase (plist-get q :type)
+      ('permission
+       (concat (propertize (overmind--question-summary (plist-get q :buffer))
+                           'face 'overmind-blocked)
+               (propertize "  · y allow · ! always · v details/reject" 'face 'shadow)))
+      ('form
+       (concat (propertize (overmind--question-summary (plist-get q :buffer))
+                           'face 'overmind-blocked)
+               (propertize "  · RET answer in the shell" 'face 'shadow)))
+      ('reply
+       (concat (propertize "● " 'face 'overmind-waiting)
+               (or (overmind--first-line
+                    (overmind--last-agent-message (plist-get q :file)))
+                   "your move")
+               (propertize "  · r reply · v more" 'face 'shadow)))
+      (_
+       (let ((live (overmind--live project)))
+         (cond
+          ((eq (plist-get live :state) 'busy)
+           (concat (propertize "◌ working: " 'face 'overmind-llm)
+                   (or (overmind--one-line (plist-get live :title)) "")))
+          ((overmind--disk-waiting-p project)
+           (concat (propertize "⏳ " 'face 'overmind-warm)
+                   (or (overmind--first-line
+                        (overmind--last-agent-message
+                         (plist-get (plist-get project :transcript) :path)))
+                       (overmind--one-line
+                        (plist-get (plist-get project :llm) :waiting_text))
+                       "")))
+          ((plist-get rec :last)
+           (concat (propertize "you last said: " 'face 'shadow)
+                   (plist-get rec :last)))))))))
+
+(defun overmind--eldoc (callback &rest _)
+  "Eldoc function: report the hint for the row at point through CALLBACK."
+  (when-let* ((p (tabulated-list-get-id)))
+    (funcall callback (overmind--row-hint p))))
+
+(defvar-local overmind--follow-row nil
+  "Path of the row the follow preview last showed.")
+
+(defun overmind--follow-update (&optional force)
+  "Refresh the follow preview if point moved to another row, or FORCE."
+  (when (and overmind--follow (derived-mode-p 'overmind-mode))
+    (let* ((p (tabulated-list-get-id))
+           (path (plist-get p :path)))
+      (when (and p (or force (not (equal path overmind--follow-row))))
+        (setq overmind--follow-row path)
+        (overmind--show-question p (overmind--question p))))))
+
+(defun overmind-toggle-follow ()
+  "Toggle a details window that follows the row at point.
+It shows the pending question, or where you left off, for the project
+on the current line, and updates as you move."
+  (interactive)
+  (setq overmind--follow (not overmind--follow))
+  (if overmind--follow
+      (overmind--follow-update t)
+    (when-let* ((win (get-buffer-window overmind--details-buffer)))
+      (delete-window win)))
+  (message "Follow preview %s" (if overmind--follow "on" "off")))
 
 (defun overmind-toggle-attention ()
   "Toggle between attention-only and all-projects views."
   (interactive)
   (setq overmind--attention-only (not overmind--attention-only))
-  (overmind--refresh))
+  (overmind--render))
 
 (defun overmind-toggle-archived ()
   "Toggle whether completed/archived projects are shown."
   (interactive)
   (setq overmind--show-archived (not overmind--show-archived))
-  (overmind--refresh))
+  (overmind--render))
 
 (defun overmind-toggle-waiting ()
   "Toggle showing only projects where an agent is waiting for a reply."
   (interactive)
   (setq overmind--waiting-only (not overmind--waiting-only))
-  (overmind--refresh))
+  (overmind--render))
 
 (defun overmind--set-status (status &optional note)
   "Set STATUS (with optional NOTE) on the project under point via overmind-scan."
@@ -369,10 +1077,9 @@ last prompt, for the project under point."
   (overmind--set-status "active"))
 
 (defun overmind-refresh ()
-  "Re-scan and repopulate the dashboard."
+  "Re-scan and repopulate the dashboard (in the background)."
   (interactive)
-  (overmind--refresh)
-  (message "Overmind refreshed"))
+  (overmind--refresh (lambda () (message "Overmind refreshed"))))
 
 (defun overmind-legend ()
   "Explain the dashboard columns, value notation, and keys."
@@ -382,24 +1089,46 @@ last prompt, for the project under point."
     (princ "==============================\n\n")
     (princ "Project  repo name; colour = staleness\n")
     (princ "           green fresh (<7d)  amber warm (<30d)  red stale (>=30d)\n")
+    (princ "Agent    live agent-shell state for this project (updates by itself)\n")
+    (princ "           ⚠ perm    an agent is blocked on a permission prompt\n")
+    (princ "           ● you     an agent finished its turn: your move\n")
+    (princ "           ◌ busy    an agent is working; nothing needed from you\n")
+    (princ "           +N        N more shells open in this project\n")
+    (princ "           ⏳ resume  no shell open, but the last Claude session\n")
+    (princ "                     ended on your turn\n")
+    (princ "           -         no shell open, nothing pending\n")
+    (princ "         For ⚠ rows, Context shows what the agent asks permission for.\n")
+    (princ "         Projects with ⚠ or ● float to the top; the rest are ordered by\n")
+    (princ "         most recent conversation, then projects without one.\n")
     (princ "Branch   current git branch ('HEAD' if detached, '?' if no commits)\n")
     (princ "Dirty    M+U?  — M modified/staged files, U untracked; '-' if clean\n")
     (princ "↑↓       commits ahead / behind the upstream branch\n")
     (princ "Idle     time since the last commit OR LLM activity, whichever newer\n")
-    (princ "LLM      number of Claude sessions for this repo\n")
-    (princ "           N⏳  — an agent finished its turn and is waiting for YOUR reply\n")
-    (princ "Status   what needs you, most actionable first:\n")
-    (princ "           reply       an agent is waiting for your reply\n")
+    (princ "Status   git state that needs you:\n")
     (princ "           uncommitted working-tree changes not committed\n")
     (princ "           unpushed    local commits not pushed upstream\n")
     (princ "           stash       entries in the git stash\n")
     (princ "           stale       no activity for a long time\n")
     (princ "           DONE/ARCHIVED  marked finished (hidden by default)\n")
-    (princ "           ok          clean, nothing pending\n\n")
+    (princ "           ok          clean, nothing pending\n")
+    (princ "Context  where you left off: age of the last exchange and the\n")
+    (princ "         conversation's topic (live shell first, else the newest\n")
+    (princ "         agent-shell transcript or Claude session)\n\n")
     (princ "Keys\n----\n")
-    (princ "g refresh   RET/o dired   m magit   t terminal   l start/resume LLM\n")
-    (princ "v last LLM msg   c done   x archive   u reactivate\n")
-    (princ "S attention-only   w agent-waiting   A show archived\n")
+    (princ "g refresh   RET agent discussion (offers a new one if none)   o dired\n")
+    (princ "m magit   t terminal   l start/resume LLM\n")
+    (princ "Moving onto a row shows, in the echo area, what its agent waits on\n")
+    (princ "(or its last message).  f toggles a window that follows point with\n")
+    (princ "the full question / last exchange.\n")
+    (princ "v show that panel and act on it:\n")
+    (princ "    permission: y allow  n reject+interrupt  ! always  d diff\n")
+    (princ "    any shell:  r reply      RET go to the shell      q quit\n")
+    (princ "y / ! allow / always allow straight from a ⚠ row   r reply from the row\n")
+    (princ "TAB next project waiting on you   T open latest transcript\n")
+    (princ "c mark the project completed (optional note): it stops asking for\n")
+    (princ "  attention, is hidden, and shows as DONE with A.  x archive likewise.\n")
+    (princ "  u makes it active again.\n")
+    (princ "S attention-only   w agent waiting on you   A show archived\n")
     (princ "P pull+rebase all (C-u = dry run)   W web server (C-u = export)\n")))
 
 (defvar overmind--web-process nil
@@ -482,12 +1211,18 @@ Runs asynchronously; the dashboard refreshes when it finishes."
 ;; take effect without a full Emacs restart.
 (let ((map overmind-mode-map))
   (define-key map (kbd "g")   #'overmind-refresh)
-  (define-key map (kbd "RET") #'overmind-dired)
+  (define-key map (kbd "RET") #'overmind-visit)
   (define-key map (kbd "o")   #'overmind-dired)
   (define-key map (kbd "m")   #'overmind-magit)
   (define-key map (kbd "t")   #'overmind-terminal)
   (define-key map (kbd "l")   #'overmind-llm)
-  (define-key map (kbd "v")   #'overmind-view-llm)
+  (define-key map (kbd "v")   #'overmind-view)
+  (define-key map (kbd "y")   #'overmind-allow)
+  (define-key map (kbd "!")   #'overmind-allow-always)
+  (define-key map (kbd "r")   #'overmind-reply)
+  (define-key map (kbd "TAB") #'overmind-next-question)
+  (define-key map (kbd "f")   #'overmind-toggle-follow)
+  (define-key map (kbd "T")   #'overmind-transcript)
   (define-key map (kbd "S")   #'overmind-toggle-attention)
   (define-key map (kbd "A")   #'overmind-toggle-archived)
   (define-key map (kbd "w")   #'overmind-toggle-waiting)
@@ -501,13 +1236,19 @@ Runs asynchronously; the dashboard refreshes when it finishes."
 (define-derived-mode overmind-mode tabulated-list-mode "Overmind"
   "Major mode for the Overmind project dashboard."
   (setq tabulated-list-format
-        [("Project" 26 t)
-         ("Branch" 18 t)
-         ("Dirty" 8 t)
-         ("↑↓" 6 t)
-         ("Idle" 7 overmind--idle-sort)
-         ("LLM" 5 t)
-         ("Status" 28 t)])
+        [("Project" 24 t)
+         ("Agent" 10 t)
+         ("Branch" 16 t)
+         ("Dirty" 7 t)
+         ("↑↓" 5 t)
+         ("Idle" 6 overmind--idle-sort)
+         ("Status" 20 t)
+         ("Context" 50 nil)])
+  (setq-local truncate-lines t)
+  (add-hook 'eldoc-documentation-functions #'overmind--eldoc nil t)
+  (setq-local eldoc-echo-area-use-multiline-p nil)
+  (eldoc-mode 1)
+  (add-hook 'post-command-hook #'overmind--follow-update nil t)
   (setq tabulated-list-padding 1)
   (setq tabulated-list-sort-key nil)   ; keep scanner's attention ordering
   ;; Column titles live in the header line (set by `tabulated-list-init-header');
@@ -515,7 +1256,7 @@ Runs asynchronously; the dashboard refreshes when it finishes."
   (setq-local mode-line-format
               '("%e " mode-line-buffer-identification
                 "  " (:eval overmind--summary)
-                "   " (:propertize "?:legend g:refresh l:LLM P:pull W:web"
+                "   " (:propertize "?:legend RET:agent v:question f:follow TAB:next y/!:allow r:reply"
                                    face shadow)))
   (tabulated-list-init-header))
 
@@ -530,8 +1271,13 @@ Runs asynchronously; the dashboard refreshes when it finishes."
   (interactive)
   (let ((buf (get-buffer-create "*overmind*")))
     (with-current-buffer buf
-      (overmind-mode)
+      ;; Reuse an existing dashboard: its last data (and filters) show at
+      ;; once, and the scan refreshes it in the background.
+      (if (derived-mode-p 'overmind-mode)
+          (overmind--render)
+        (overmind-mode))
       (overmind--refresh))
+    (overmind--start-timer)
     (pop-to-buffer-same-window buf)))
 
 (provide 'overmind)
