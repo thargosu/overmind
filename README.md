@@ -231,6 +231,7 @@ Then `M-x overmind`. Keys in the dashboard:
 | Key | Action |
 |-----|--------|
 | `?` | legend — explains every column, value, and key |
+| `n` / `p` | next / previous project |
 | `g` | refresh (re-scan) |
 | `RET` | **jump to the project's agent-shell** (pick if several; offers a new one if none) |
 | `o` | open project in Dired |
