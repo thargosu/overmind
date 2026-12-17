@@ -173,6 +173,9 @@ The agent still asks before running commands, as its permissions say."
 (defface overmind-blocked '((t :inherit error :weight bold))
   "Face for projects where an agent is waiting on a permission prompt.")
 
+(defface overmind-forgotten '((t :inherit overmind-stale :weight bold))
+  "Face for unsaved work left untouched for days.")
+
 (defface overmind-note '((t :inherit font-lock-doc-face))
   "Face for your own \"where I left off\" notes.")
 
@@ -181,6 +184,9 @@ The agent still asks before running commands, as its permissions say."
 
 (defvar-local overmind--show-archived nil
   "When non-nil, also show completed/archived projects.")
+
+(defvar-local overmind--forgotten-only nil
+  "When non-nil, show only projects with forgotten unsaved work.")
 
 (defvar-local overmind--waiting-only nil
   "When non-nil, show only projects where an agent is waiting for a reply.")
@@ -419,6 +425,7 @@ LIVE is P's `overmind--live' info."
          (staleness (plist-get p :staleness))
          ;; Agent state has its own column now; keep Status about git.
          (attention (remove "reply" (plist-get p :attention)))
+         (forgotten (member "forgotten" attention))
          (dirty-str (if (or (> dirty 0) (> untracked 0))
                         (format "%d+%d?" dirty untracked) "-"))
          (ab (concat (when (> ahead 0) (format "↑%d" ahead))
@@ -433,6 +440,11 @@ LIVE is P's `overmind--live' info."
                                      (if (and note (not (string-empty-p note)))
                                          (concat ": " note) ""))
                              'face 'overmind-done))
+           (forgotten
+            (propertize (concat "⚑ " (string-join (remove "forgotten" attention) ","))
+                        'face 'overmind-forgotten
+                        'help-echo (format "Unsaved work untouched for %s"
+                                           (overmind--idle-string idle))))
            (attention (propertize (string-join attention ",") 'face 'overmind-dirty))
            (t (propertize "ok" 'face 'overmind-fresh)))))
     (list p
@@ -497,7 +509,9 @@ the scanner's order; completed/archived projects sink."
                                 (or (not overmind--attention-only)
                                     wants
                                     (remove "reply" (plist-get p :attention)))
-                                (or (not overmind--waiting-only) wants))
+                                (or (not overmind--waiting-only) wants)
+                                (or (not overmind--forgotten-only)
+                                    (member "forgotten" (plist-get p :attention))))
                        (cons (overmind--sort-key p live) (overmind--row p live)))))
                  overmind--projects)))
          ;; `sort' is stable: ties keep the scanner's order.
@@ -586,9 +600,16 @@ SHOWN and TOTAL default to the counts of the last redraw."
       (setq overmind--counts (cons shown total))
     (setq shown (car overmind--counts) total (cdr overmind--counts)))
   (setq overmind--summary
-        (format "%d/%d%s%s%s · %s%s"
+        (format "%d/%d%s%s%s%s%s · %s%s"
                 shown total
+                (let ((n (seq-count (lambda (p) (member "forgotten" (plist-get p :attention)))
+                                    overmind--projects)))
+                  (if (> n 0)
+                      (propertize (format " ⚑%d" n) 'face 'overmind-forgotten
+                                  'help-echo "Projects with forgotten unsaved work (F shows them)")
+                    ""))
                 (if overmind--attention-only " [attention]" "")
+                (if overmind--forgotten-only " [forgotten]" "")
                 (if overmind--waiting-only " [waiting]" "")
                 (if overmind--show-archived " [+archived]" "")
                 (if overmind--generated
@@ -1724,6 +1745,12 @@ on the current line, and updates as you move."
   (setq overmind--show-archived (not overmind--show-archived))
   (overmind--render))
 
+(defun overmind-toggle-forgotten ()
+  "Toggle showing only projects with forgotten unsaved work (⚑)."
+  (interactive)
+  (setq overmind--forgotten-only (not overmind--forgotten-only))
+  (overmind--render))
+
 (defun overmind-toggle-waiting ()
   "Toggle showing only projects where an agent is waiting for a reply."
   (interactive)
@@ -1814,6 +1841,9 @@ in the row hint and the v panel."
     (princ "           unpushed    local commits not pushed upstream\n")
     (princ "           stash       entries in the git stash\n")
     (princ "           stale       no activity for a long time\n")
+    (princ "           ⚑ ...       forgotten: uncommitted/unpushed/stashed work\n")
+    (princ "                       untouched for 7+ days (F shows only these;\n")
+    (princ "                       the mode line counts them)\n")
     (princ "           DONE/ARCHIVED  marked finished (hidden by default)\n")
     (princ "           ok          clean, nothing pending\n")
     (princ "Context  where you left off: age of the last exchange and the\n")
@@ -1839,7 +1869,8 @@ in the row hint and the v panel."
     (princ "c mark the project completed (optional note): it stops asking for\n")
     (princ "  attention, is hidden, and shows as DONE with A.  x archive likewise.\n")
     (princ "  u makes it active again.\n")
-    (princ "S attention-only   w agent waiting on you   A show archived\n")
+    (princ "S attention-only   w agent waiting on you   F forgotten work\n")
+    (princ "A show archived\n")
     (princ "P pull+rebase all (C-u = dry run)   W web server (C-u = export)\n")
     (princ "\nAnywhere in Emacs (overmind-watch-mode, on once the dashboard opened):\n")
     (princ "  the mode line shows ⚠N agents blocked on you, ●N finished a turn\n")
@@ -1946,6 +1977,7 @@ Runs asynchronously; the dashboard refreshes when it finishes."
   (define-key map (kbd "S")   #'overmind-toggle-attention)
   (define-key map (kbd "A")   #'overmind-toggle-archived)
   (define-key map (kbd "w")   #'overmind-toggle-waiting)
+  (define-key map (kbd "F")   #'overmind-toggle-forgotten)
   (define-key map (kbd "c")   #'overmind-mark-done)
   (define-key map (kbd "x")   #'overmind-archive)
   (define-key map (kbd "u")   #'overmind-reactivate)

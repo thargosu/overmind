@@ -48,6 +48,7 @@ VALID_STATUS = ("active", "done", "archived")
 
 WARM_DAYS = 7      # fresh   : idle < WARM_DAYS
 STALE_DAYS = 30    # warm    : WARM_DAYS <= idle < STALE_DAYS; stale : >=
+FORGOTTEN_DAYS = 7  # unsaved work (uncommitted/unpushed/stash) idle this long
 
 
 def load_roots(cli_roots):
@@ -545,6 +546,11 @@ def attention(repo_info):
     if repo_info.get("llm", {}).get("waiting"):
         tags.append("reply")          # agent is waiting for your reply
     g = repo_info["git"]
+    # Untracked files alone don't count: they are often build leftovers.
+    unsaved = g["dirty"] or g["ahead"] or g["stash"]
+    idle = repo_info.get("idle_days")
+    if unsaved and idle is not None and idle >= FORGOTTEN_DAYS:
+        tags.append("forgotten")      # work left lying around, easy to lose
     if g["dirty"] or g["untracked"]:
         tags.append("uncommitted")
     if g["ahead"]:

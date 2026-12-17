@@ -118,6 +118,7 @@ function card(p){
   const badges=[];
   if(l.waiting) badges.push('<span class="b reply">⏳ reply</span>');
   if(done) badges.push('<span class="b done">'+esc(p.status.toUpperCase())+'</span>');
+  if((p.attention||[]).includes("forgotten")) badges.push('<span class="b stale">⚑ forgotten</span>');
   if(g.dirty||g.untracked) badges.push('<span class="b git">'+g.dirty+'+'+g.untracked+'?</span>');
   if(g.ahead) badges.push('<span class="b git">↑'+g.ahead+'</span>');
   if(g.behind) badges.push('<span class="b git">↓'+g.behind+'</span>');

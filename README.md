@@ -78,6 +78,16 @@ first. Completed/archived projects sink. In Emacs, projects where a live agent
 is waiting on you come before everything else, and live shell activity counts
 as recency.
 
+### Forgotten work
+
+A project whose tracked files are modified, or that has unpushed commits or
+stashes, and that nobody touched for 7 days or more is tagged `forgotten`:
+work left lying around, easy to lose or to forget the point of. Untracked
+files alone don't count (they are often build leftovers). The dashboard
+shows it as `⚑` in Status, counts it in the mode line (`⚑11`), and `F`
+filters to those projects; the web view shows a badge. For each one: finish
+it (`p commit and push`), or archive the project (`x`) if it's abandoned.
+
 ## Updating all repos safely
 
 `bin/overmind-pull` brings every repo with a remote up to date — without ever
@@ -231,6 +241,7 @@ Then `M-x overmind`. Keys in the dashboard:
 | `U` | agent usage: plan limits, tokens and API value by project and model |
 | `S` | toggle attention-only ↔ all active |
 | `w` | toggle showing only projects where an agent is waiting on you |
+| `F` | toggle showing only **forgotten work** (`⚑`) |
 | `A` | toggle showing completed/archived |
 | click a column header | sort by it |
 
