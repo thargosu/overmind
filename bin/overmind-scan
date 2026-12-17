@@ -73,6 +73,88 @@ def load_roots(cli_roots):
     return out
 
 
+def _norm_root(path):
+    return os.path.normpath(os.path.abspath(os.path.expanduser(path)))
+
+
+def _abbrev(path):
+    """PATH with the home directory written as ~ (portable in roots.txt)."""
+    home = os.path.expanduser("~")
+    if path == home or path.startswith(home + os.sep):
+        return "~" + path[len(home):]
+    return path
+
+
+def _root_lines():
+    if not os.path.exists(CONFIG_FILE):
+        return []
+    with open(CONFIG_FILE) as fh:
+        return fh.read().splitlines()
+
+
+def _is_root_line(line):
+    line = line.strip()
+    return bool(line) and not line.startswith("#")
+
+
+def _write_root_lines(lines):
+    os.makedirs(os.path.dirname(CONFIG_FILE), exist_ok=True)
+    tmp = CONFIG_FILE + ".tmp"
+    with open(tmp, "w") as fh:
+        fh.write("\n".join(lines) + "\n")
+    os.replace(tmp, CONFIG_FILE)
+
+
+def list_roots():
+    """The roots scanned, and whether they come from roots.txt or defaults."""
+    entries = [l.strip() for l in _root_lines() if _is_root_line(l)]
+    roots = entries or list(DEFAULT_ROOTS)
+    return {"config": CONFIG_FILE, "default": not entries,
+            "roots": [{"root": r, "path": _norm_root(r),
+                       "exists": os.path.isdir(_norm_root(r))} for r in roots]}
+
+
+def add_root(path):
+    """Add PATH to roots.txt.  The first time, keep the default roots that
+    were being scanned, so adding a folder never hides the others."""
+    p = _norm_root(path)
+    if not os.path.isdir(p):
+        raise SystemExit(f"overmind-scan: not a directory: {path}")
+    lines = _root_lines()
+    entries = [l.strip() for l in lines if _is_root_line(l)]
+    if any(_norm_root(e) == p for e in entries):
+        return f"already watched: {_abbrev(p)}"
+    kept = []
+    if not entries:
+        if not lines:
+            lines = ["# Folders overmind scans for git repositories, one per line."]
+        for d in DEFAULT_ROOTS:
+            if _norm_root(d) != p and os.path.isdir(_norm_root(d)):
+                lines.append(d)
+                kept.append(d)
+    lines.append(_abbrev(p))
+    _write_root_lines(lines)
+    msg = f"watching {_abbrev(p)}"
+    if kept:
+        msg += f" (and still {', '.join(kept)}, the default until now)"
+    return msg
+
+
+def remove_root(path):
+    """Remove PATH from roots.txt (comments and other roots are kept)."""
+    p = _norm_root(path)
+    lines = _root_lines()
+    kept = [l for l in lines
+            if not (_is_root_line(l) and _norm_root(l.strip()) == p)]
+    if len(kept) == len(lines):
+        raise SystemExit(f"overmind-scan: not in {_abbrev(CONFIG_FILE)}: {path}")
+    _write_root_lines(kept)
+    msg = f"stopped watching {_abbrev(p)}"
+    if not any(_is_root_line(l) for l in kept):
+        msg += f"; none left, so the default {', '.join(DEFAULT_ROOTS)} is scanned"
+    return msg
+
+
 # ---------------------------------------------------------------------------
 # Status state (completed / archived)
 # ---------------------------------------------------------------------------
@@ -1124,7 +1206,33 @@ def main():
                     help='with --mark, set where you left off ("" clears it)')
     ap.add_argument("--note", default="",
                     help="optional note to store with --mark")
+    ap.add_argument("--add-root", metavar="DIR",
+                    help="watch DIR from now on (adds it to roots.txt)")
+    ap.add_argument("--remove-root", metavar="DIR",
+                    help="stop watching DIR (removes it from roots.txt)")
+    ap.add_argument("--list-roots", action="store_true",
+                    help="show the watched folders (JSON, or --text)")
     args = ap.parse_args()
+
+    if args.add_root or args.remove_root:
+        if args.add_root:
+            print(add_root(args.add_root))
+        if args.remove_root:
+            print(remove_root(args.remove_root))
+        return
+
+    if args.list_roots:
+        doc = list_roots()
+        if args.text:
+            src = ("default (no " + _abbrev(doc["config"]) + ")" if doc["default"]
+                   else _abbrev(doc["config"]))
+            print(f"Watched folders, from {src}:")
+            for r in doc["roots"]:
+                print(f"  {r['root']}" + ("" if r["exists"] else "   (missing)"))
+        else:
+            json.dump(doc, sys.stdout, indent=2 if args.pretty else None)
+            sys.stdout.write("\n")
+        return
 
     if args.mark:
         if not args.status and args.resume is None:

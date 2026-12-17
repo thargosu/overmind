@@ -1793,6 +1793,62 @@ in the row hint and the v panel."
     (overmind--render)
     (message (if (string-empty-p text) "Note cleared" "Noted"))))
 
+;;;; Watched folders
+
+(defun overmind--scan-call (&rest args)
+  "Run overmind-scan with ARGS and return its trimmed output.
+Signal an error with the scanner's message if it fails."
+  (with-temp-buffer
+    (let ((status (apply #'call-process overmind-scan-program nil t nil args))
+          (out (string-trim (buffer-string))))
+      (unless (eq 0 status)
+        (user-error "%s" (replace-regexp-in-string "\\`overmind-scan: " "" out)))
+      out)))
+
+(defun overmind--roots ()
+  "The folders overmind scans, as a plist from overmind-scan --list-roots."
+  (with-temp-buffer
+    (insert (overmind--scan-call "--list-roots"))
+    (goto-char (point-min))
+    (overmind--parse-json)))
+
+(defun overmind--after-roots-change (msg)
+  "Show MSG and rescan the dashboard if it is open."
+  (when-let ((buf (get-buffer "*overmind*")))
+    (with-current-buffer buf (overmind--refresh)))
+  (message "Overmind: %s" msg))
+
+;;;###autoload
+(defun overmind-add-root (dir)
+  "Watch DIR from now on: overmind lists the git repositories inside it.
+DIR is added to ~/.config/overmind/roots.txt.  The first time, the
+default folder (~/dev), if it exists, stays watched as well."
+  (interactive (list (read-directory-name "Watch folder for git repos: "
+                                          nil nil t)))
+  (overmind--after-roots-change
+   (overmind--scan-call "--add-root" (expand-file-name dir))))
+
+(defun overmind-remove-root (root)
+  "Stop watching ROOT, one of the folders in roots.txt.
+Its projects disappear from the dashboard; their notes and statuses are
+kept, should you watch it again."
+  (interactive
+   (let* ((doc (overmind--roots))
+          (roots (mapcar (lambda (r) (plist-get r :root)) (plist-get doc :roots)))
+          (here (and (derived-mode-p 'overmind-mode)
+                     (plist-get (tabulated-list-get-id) :path)))
+          (default (cl-find-if (lambda (r)
+                                 (and here (file-in-directory-p here r)))
+                               roots)))
+     (when (eq t (plist-get doc :default))
+       (user-error "No folder configured yet: %s is scanned by default; add one with +"
+                   (string-join roots ", ")))
+     (list (completing-read (if default
+                                (format "Stop watching (default %s): " default)
+                              "Stop watching: ")
+                            roots nil t nil nil default))))
+  (overmind--after-roots-change (overmind--scan-call "--remove-root" root)))
+
 (defun overmind-mark-done (note)
   "Mark the project under point completed, with an optional NOTE."
   (interactive (list (read-string "Done — note (optional): ")))
@@ -1872,6 +1928,8 @@ in the row hint and the v panel."
     (princ "S attention-only   w agent waiting on you   F forgotten work\n")
     (princ "A show archived\n")
     (princ "P pull+rebase all (C-u = dry run)   W web server (C-u = export)\n")
+    (princ "+ watch another folder of repositories   - stop watching one\n")
+    (princ "  (both edit ~/.config/overmind/roots.txt and rescan)\n")
     (princ "\nAnywhere in Emacs (overmind-watch-mode, on once the dashboard opened):\n")
     (princ "  the mode line shows ⚠N agents blocked on you, ●N finished a turn\n")
     (princ "  you have not seen; click it or M-x overmind-jump to go to the next.\n")
@@ -1984,6 +2042,8 @@ Runs asynchronously; the dashboard refreshes when it finishes."
   (define-key map (kbd "P")   #'overmind-pull-all)
   (define-key map (kbd "W")   #'overmind-web-serve)
   (define-key map (kbd "U")   #'overmind-usage)
+  (define-key map (kbd "+")   #'overmind-add-root)
+  (define-key map (kbd "-")   #'overmind-remove-root)
   (define-key map (kbd "?")   #'overmind-legend))
 
 (define-derived-mode overmind-mode tabulated-list-mode "Overmind"

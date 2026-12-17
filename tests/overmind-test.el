@@ -221,3 +221,30 @@ whose agent-shell status is STATE (a symbol), cwd DIR.  The variable
 
 (provide 'overmind-test)
 ;;; overmind-test.el ends here
+
+(ert-deftest overmind-test-add-and-remove-root ()
+  "+ and - edit roots.txt through the real scanner, in a temporary HOME."
+  (let* ((home (make-temp-file "om-home" t))
+         (process-environment (cons (concat "HOME=" home) process-environment))
+         (work (expand-file-name "work" home))
+         (roots (expand-file-name ".config/overmind/roots.txt" home))
+         (default-directory "/tmp/")
+         messages)
+    (unwind-protect
+        (cl-letf (((symbol-function 'message)
+                   (lambda (fmt &rest args) (push (apply #'format fmt args) messages))))
+          (make-directory work)
+          (should (eq t (plist-get (overmind--roots) :default)))
+          (overmind-add-root work)
+          (should (string-match-p "watching ~/work" (car messages)))
+          (should (member "~/work" (split-string
+                                    (with-temp-buffer
+                                      (insert-file-contents roots) (buffer-string))
+                                    "\n")))
+          (should (eq :json-false (plist-get (overmind--roots) :default)))
+          (overmind-remove-root "~/work")
+          (should (string-match-p "stopped watching ~/work" (car messages)))
+          (should-error (overmind-remove-root "~/work") :type 'user-error)
+          (should-error (overmind-add-root (expand-file-name "nope" home))
+                        :type 'user-error))
+      (delete-directory home t))))

@@ -346,5 +346,64 @@ class Usage(TempHome):
         self.assertEqual(agents["opencode"]["note"], "configured, never used")
 
 
+class Roots(TempHome):
+    def setUp(self):
+        super().setUp()
+        self.saved_roots = (scan.CONFIG_FILE, scan.DEFAULT_ROOTS)
+        scan.CONFIG_FILE = self.path("config", "roots.txt")
+        self.dev = self.path("dev")
+        self.work = self.path("work")
+        os.makedirs(self.dev)
+        os.makedirs(self.work)
+        scan.DEFAULT_ROOTS = [self.dev]
+
+    def tearDown(self):
+        scan.CONFIG_FILE, scan.DEFAULT_ROOTS = self.saved_roots
+        super().tearDown()
+
+    def roots(self):
+        return [r["path"] for r in scan.list_roots()["roots"]]
+
+    def test_default_until_configured(self):
+        doc = scan.list_roots()
+        self.assertTrue(doc["default"])
+        self.assertEqual(self.roots(), [self.dev])
+
+    def test_first_add_keeps_the_default(self):
+        msg = scan.add_root(self.work + "/")
+        self.assertIn("watching", msg)
+        self.assertFalse(scan.list_roots()["default"])
+        self.assertEqual(self.roots(), [self.dev, self.work])
+        self.assertEqual(scan.load_roots([]), [self.dev, self.work])
+
+    def test_first_add_skips_missing_default(self):
+        os.rmdir(self.dev)
+        scan.add_root(self.work)
+        self.assertEqual(self.roots(), [self.work])
+
+    def test_add_twice_and_not_a_directory(self):
+        scan.add_root(self.work)
+        self.assertIn("already", scan.add_root(self.work))
+        self.assertEqual(self.roots(), [self.dev, self.work])
+        with self.assertRaises(SystemExit):
+            scan.add_root(self.path("nope"))
+
+    def test_remove_keeps_comments_and_falls_back(self):
+        self.write(scan.CONFIG_FILE, "# mine\n%s\n%s\n" % (self.work, self.dev))
+        scan.remove_root(self.work)
+        with open(scan.CONFIG_FILE) as fh:
+            self.assertEqual(fh.read(), "# mine\n%s\n" % self.dev)
+        msg = scan.remove_root(self.dev + "/")
+        self.assertIn("default", msg)
+        self.assertTrue(scan.list_roots()["default"])
+        with self.assertRaises(SystemExit):
+            scan.remove_root(self.work)
+
+    def test_home_written_as_tilde(self):
+        home = os.path.expanduser("~")
+        self.assertEqual(scan._abbrev(os.path.join(home, "work")), "~/work")
+        self.assertEqual(scan._abbrev("/srv/x"), "/srv/x")
+
+
 if __name__ == "__main__":
     unittest.main()

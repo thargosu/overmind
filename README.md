@@ -34,6 +34,20 @@ Paths may contain spaces — write them literally, no quoting.
 With no config file, Overmind falls back to scanning `~/dev`. You can also add
 roots ad-hoc with `--root` (CLI) or `overmind-extra-roots` (Emacs).
 
+Rather than editing the file, from the dashboard press `+` to watch a folder
+(`M-x overmind-add-root`) and `-` to stop watching one, or from a shell:
+
+```sh
+bin/overmind-scan --add-root ~/work     # start watching a folder
+bin/overmind-scan --remove-root ~/work  # stop watching it
+bin/overmind-scan --list-roots --text   # what is watched
+```
+
+Adding the first folder keeps `~/dev` watched if it exists, since it was
+the default until then. Repositories are found up to 2 levels deep
+(`~/work/repo`, `~/work/client/repo`); change it with `overmind-depth` or
+`--depth`.
+
 Repositories are found up to `--depth` levels deep (default 2); the scanner
 never descends *into* a repo looking for more.
 
@@ -239,6 +253,7 @@ Then `M-x overmind`. Keys in the dashboard:
 | `P` | safely pull+rebase all repos (`C-u P` = dry run) |
 | `W` | start web server (`C-u W` = export static HTML) |
 | `U` | agent usage: plan limits, tokens and API value by project and model |
+| `+` / `-` | watch another folder of repositories / stop watching one (edits `roots.txt`, rescans) |
 | `S` | toggle attention-only ↔ all active |
 | `w` | toggle showing only projects where an agent is waiting on you |
 | `F` | toggle showing only **forgotten work** (`⚑`) |
