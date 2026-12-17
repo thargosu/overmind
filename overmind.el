@@ -56,6 +56,7 @@
 (require 'subr-x)
 (require 'map)
 (require 'seq)
+(require 'cl-lib)
 
 ;; agent-shell is optional and loaded lazily; these are only called on
 ;; live shells, which implies it is loaded.
@@ -63,6 +64,13 @@
 (declare-function agent-shell-interrupt "agent-shell")
 (declare-function agent-shell--send-permission-response "agent-shell")
 (declare-function agent-shell--make-diff-viewing-function "agent-shell")
+(declare-function agent-shell-prompt-queue "agent-shell-prompt-queue")
+(declare-function agent-shell-select-config "agent-shell")
+(declare-function agent-shell--start "agent-shell")
+(declare-function agent-shell--auto-preferred-config "agent-shell")
+(declare-function shell-maker-busy "shell-maker")
+(declare-function agent-shell-buffers "agent-shell")
+(declare-function agent-shell "agent-shell")
 
 (defgroup overmind nil
   "Supervise git projects and LLM tasks."
@@ -119,6 +127,23 @@ The dashboard is only redrawn when it is visible and something changed."
 Token counts come from local logs and refresh with every scan; the plan
 limits need a short request to Claude Code (bin/overmind-claude-limits)."
   :type 'integer)
+
+(defcustom overmind-presets
+  '(("commit" .
+     "Review the uncommitted changes in this repository and commit them, split into logical commits with clear messages. Do not push.")
+    ("commit and push" .
+     "Review the uncommitted changes in this repository, commit them in logical commits with clear messages, then push the current branch to its upstream. If there is no upstream or the push is rejected, stop and tell me; never force-push.")
+    ("push" .
+     "Push the current branch to its upstream. If there is no upstream or the push is rejected, stop and tell me; never force-push.")
+    ("pull" .
+     "Pull the latest changes of the current branch with rebase. If there are conflicts, stop and show them to me instead of resolving them.")
+    ("status" .
+     "In a few lines, summarize this repository's state: uncommitted changes, unpushed commits, work in progress, and the obvious next step. Do not change anything.")
+    ("wrap up" .
+     "We are pausing this work. Commit what is in progress (a WIP commit is fine), then tell me in two lines where we stand and what the next step is."))
+  "Prompts that \\[overmind-preset] sends to a project's agent, by name.
+The agent still asks before running commands, as its permissions say."
+  :type '(alist :key-type (string :tag "Name") :value-type (string :tag "Prompt")))
 
 (defcustom overmind-terminal-function
   (cond ((fboundp 'vterm) (lambda () (vterm)))
@@ -892,20 +917,26 @@ none, offer to start a new agent-shell there."
                 (agent-shell '(4))
               (user-error "agent-shell is not installed")))
         (message "No agent started for %s" name)))
-     ((null (cdr shells))
-      (pop-to-buffer-same-window (car shells)))
      (t
-      (let* ((choices (mapcar (lambda (b) (cons (overmind--shell-label b) b))
-                              shells))
-             (pick (completing-read
-                    (format "Agent shell in %s: " name)
-                    (lambda (string pred action)
-                      (if (eq action 'metadata)
-                          '(metadata (display-sort-function . identity))
-                        (complete-with-action action (mapcar #'car choices)
-                                              string pred)))
-                    nil t nil nil (caar choices))))
-        (pop-to-buffer-same-window (cdr (assoc pick choices))))))))
+      (pop-to-buffer-same-window
+       (overmind--choose-shell shells (format "Agent shell in %s: " name)))))))
+
+(defun overmind--choose-shell (shells prompt)
+  "Return the only buffer of SHELLS, or let the user pick one with PROMPT.
+SHELLS are offered in their order (those waiting on you first)."
+  (if (null (cdr shells))
+      (car shells)
+    (let* ((choices (mapcar (lambda (b) (cons (overmind--shell-label b) b))
+                            shells))
+           (pick (completing-read
+                  prompt
+                  (lambda (string pred action)
+                    (if (eq action 'metadata)
+                        '(metadata (display-sort-function . identity))
+                      (complete-with-action action (mapcar #'car choices)
+                                            string pred)))
+                  nil t nil nil (caar choices))))
+      (cdr (assoc pick choices)))))
 
 ;; Questions: permissions, forms, and agents waiting on your reply -----------
 
@@ -1139,17 +1170,164 @@ interrupts the turn, as agent-shell's own reject button does."
 
 (defun overmind-reply (&optional project shell)
   "Type a reply and send it to the agent in PROJECT's SHELL.
-Interactively, use the project under point and its first live shell."
+Interactively, use the project under point and its first live shell.  A
+busy agent gets it after its current turn.  With no shell open, offer to
+start one with the text as its first prompt."
   (interactive)
   (let* ((project (or project (overmind--current)))
-         (shell (or shell (car (overmind--project-shells project))
-                    (user-error "No live agent shell in %s"
-                                (plist-get project :name))))
-         (text (read-string (format "Reply to %s: " (buffer-name shell)))))
-    (when (string-empty-p (string-trim text))
+         (shell (or shell (car (overmind--project-shells project))))
+         (text (string-trim
+                (read-string (if shell
+                                 (format "Reply to %s: " (buffer-name shell))
+                               (format "No agent in %s; new task: "
+                                       (plist-get project :name)))
+                             nil 'overmind--prompt-history))))
+    (when (string-empty-p text)
       (user-error "Empty reply"))
-    (agent-shell-insert :text text :submit t :no-focus t :shell-buffer shell)
-    (message "Sent to %s" (buffer-name shell))))
+    (message "%s" (if shell
+                      (overmind--deliver shell text)
+                    (overmind--send-new project text (overmind--select-agent))))))
+
+;; Sending work to agents ------------------------------------------------------
+
+(defvar overmind--prompt-history nil
+  "Prompts typed for agents from the dashboard.")
+
+(defun overmind--require-agent-shell ()
+  (unless (require 'agent-shell nil t)
+    (user-error "agent-shell is not installed")))
+
+(defun overmind--select-agent ()
+  "The agent config for new shells: the configured default, else ask."
+  (overmind--require-agent-shell)
+  (or (and (fboundp 'agent-shell--auto-preferred-config)
+           (agent-shell--auto-preferred-config))
+      (agent-shell-select-config :prompt "Agent for the new shell: ")))
+
+(defun overmind--start-shell (project config)
+  "Start a new agent shell with CONFIG in PROJECT, without showing it.
+Return its buffer."
+  (let ((default-directory (file-name-as-directory (plist-get project :path))))
+    (if (fboundp 'agent-shell--start)
+        (agent-shell--start :config config :no-focus t :new-session t
+                            :cwd default-directory)
+      ;; Older agent-shell: go through the command, then find the new buffer.
+      (let ((before (agent-shell-buffers)))
+        (save-window-excursion (agent-shell '(4)))
+        (or (seq-find (lambda (b) (not (memq b before))) (agent-shell-buffers))
+            (user-error "Could not start an agent shell"))))))
+
+(defun overmind--deliver (shell prompt)
+  "Send PROMPT to SHELL, or queue it there if its agent is busy.
+Return a short report of what happened."
+  (let ((busy (with-current-buffer shell
+                (and (fboundp 'shell-maker-busy) (shell-maker-busy)))))
+    (with-current-buffer shell
+      (if (and busy (fboundp 'agent-shell-prompt-queue))
+          (agent-shell-prompt-queue prompt)
+        (agent-shell-insert :text prompt :submit t :no-focus t
+                            :shell-buffer shell)))
+    (format "%s %s" (if busy "Queued for" "Sent to") (buffer-name shell))))
+
+(defun overmind--send-new (project prompt config)
+  "Start a new agent with CONFIG in PROJECT and give it PROMPT.
+The prompt is submitted as soon as the agent is ready."
+  (let ((shell (overmind--start-shell project config)))
+    (agent-shell-insert :text prompt :submit t :no-focus t :shell-buffer shell)
+    (format "Started %s with your prompt" (buffer-name shell))))
+
+(defun overmind-task ()
+  "Start a new agent in the project under point with a prompt you type.
+The shell starts in the background; RET on the row goes to it."
+  (interactive)
+  (let* ((project (overmind--current))
+         (prompt (string-trim
+                  (read-string (format "New task in %s: " (plist-get project :name))
+                               nil 'overmind--prompt-history))))
+    (when (string-empty-p prompt)
+      (user-error "Empty prompt"))
+    (message "%s" (overmind--send-new project prompt (overmind--select-agent)))))
+
+(defun overmind--read-preset (prompt)
+  "Read a preset name with PROMPT; return (NAME . TEXT).
+Input that is not a preset name is taken as a prompt of its own."
+  (let* ((completion-extra-properties
+          (list :annotation-function
+                (lambda (name)
+                  (when-let* ((text (cdr (assoc name overmind-presets))))
+                    (propertize (concat "  " (truncate-string-to-width
+                                              text 70 nil nil "…"))
+                                'face 'shadow)))))
+         (name (string-trim
+                (completing-read prompt overmind-presets nil nil nil
+                                 'overmind--prompt-history))))
+    (when (string-empty-p name)
+      (user-error "No preset"))
+    (or (assoc name overmind-presets) (cons name name))))
+
+(defun overmind--project-label (project)
+  (plist-get project :name))
+
+(defun overmind--batch-targets (preset)
+  "Ask which of the shown projects get PRESET; return them.
+Projects with uncommitted or unpushed work are proposed."
+  (let* ((shown (mapcar #'car tabulated-list-entries))
+         (labels (mapcar (lambda (p) (cons (overmind--project-label p) p)) shown))
+         (default (seq-filter
+                   (lambda (p) (seq-intersection '("uncommitted" "unpushed")
+                                                 (plist-get p :attention)))
+                   shown))
+         (picked (completing-read-multiple
+                  (format "Send \"%s\" to (comma-separated): " (car preset))
+                  labels nil t
+                  (mapconcat #'overmind--project-label default ","))))
+    (delq nil (mapcar (lambda (l) (cdr (assoc l labels))) (delete-dups picked)))))
+
+(defun overmind-preset (&optional batch)
+  "Send a preset prompt (see `overmind-presets') to the project's agent.
+An open shell gets it (queued if busy); with none, a new agent starts.
+Typing something that is not a preset name sends it as is.
+
+With prefix BATCH, send it to several projects at once: those with
+uncommitted or unpushed work are proposed, edit the list as you like."
+  (interactive "P")
+  (if batch
+      (overmind--preset-batch)
+    (let* ((project (overmind--current))
+           (name (plist-get project :name))
+           (preset (overmind--read-preset (format "Preset for %s: " name)))
+           (shells (overmind--project-shells project)))
+      (message "%s"
+               (if shells
+                   (overmind--deliver
+                    (overmind--choose-shell shells (format "Send to which shell in %s: " name))
+                    (cdr preset))
+                 (overmind--send-new project (cdr preset) (overmind--select-agent)))))))
+
+(defun overmind--preset-batch ()
+  "Send a preset to several projects; see `overmind-preset'."
+  (let* ((preset (overmind--read-preset "Preset for several projects: "))
+         (targets (or (overmind--batch-targets preset)
+                      (user-error "No project selected")))
+         (fresh (seq-remove #'overmind--project-shells targets)))
+    (unless (y-or-n-p (format "Send \"%s\" to %d project%s (%d new agent%s)? "
+                              (car preset) (length targets)
+                              (if (cdr targets) "s" "")
+                              (length fresh) (if (= 1 (length fresh)) "" "s")))
+      (user-error "Cancelled"))
+    (let ((config (and fresh (overmind--select-agent)))
+          (sent 0) (queued 0) (started 0))
+      (dolist (p targets)
+        (let ((shell (car (overmind--project-shells p))))
+          (cond
+           ((null shell)
+            (overmind--send-new p (cdr preset) config)
+            (cl-incf started))
+           ((string-prefix-p "Queued" (overmind--deliver shell (cdr preset)))
+            (cl-incf queued))
+           (t (cl-incf sent)))))
+      (message "\"%s\": sent to %d, queued in %d busy, started %d new agent%s"
+               (car preset) sent queued started (if (= 1 started) "" "s")))))
 
 (defun overmind-view ()
   "Show what the agent in the project under point waits on, and act.
@@ -1419,6 +1597,10 @@ on the current line, and updates as you move."
     (princ "    any shell:  r reply      RET go to the shell      q quit\n")
     (princ "y / ! allow / always allow straight from a ⚠ row   r reply from the row\n")
     (princ "TAB next project waiting on you   T open latest transcript\n")
+    (princ "s new task: type a prompt, a new agent starts on it in the background\n")
+    (princ "p preset (commit, push, wrap up... see overmind-presets) to the\n")
+    (princ "  project's agent; a busy agent gets it after its turn.  C-u p sends\n")
+    (princ "  it to several projects (those with uncommitted/unpushed work proposed)\n")
     (princ "c mark the project completed (optional note): it stops asking for\n")
     (princ "  attention, is hidden, and shows as DONE with A.  x archive likewise.\n")
     (princ "  u makes it active again.\n")
@@ -1516,6 +1698,8 @@ Runs asynchronously; the dashboard refreshes when it finishes."
   (define-key map (kbd "y")   #'overmind-allow)
   (define-key map (kbd "!")   #'overmind-allow-always)
   (define-key map (kbd "r")   #'overmind-reply)
+  (define-key map (kbd "s")   #'overmind-task)
+  (define-key map (kbd "p")   #'overmind-preset)
   (define-key map (kbd "TAB") #'overmind-next-question)
   (define-key map (kbd "f")   #'overmind-toggle-follow)
   (define-key map (kbd "T")   #'overmind-transcript)
@@ -1554,7 +1738,7 @@ Runs asynchronously; the dashboard refreshes when it finishes."
               '("%e " mode-line-buffer-identification
                 "  " (:eval overmind--summary)
                 (:eval (when-let* ((u (overmind--usage-mode-line))) (concat "   " u)))
-                "   " (:propertize "?:legend RET:agent v:question f:follow TAB:next y/!:allow r:reply"
+                "   " (:propertize "?:legend RET:agent v:question TAB:next y/!:allow r:reply s:task p:preset"
                                    face shadow)))
   (tabulated-list-init-header))
 

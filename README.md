@@ -213,7 +213,9 @@ Then `M-x overmind`. Keys in the dashboard:
 | (move) | the echo area shows what the row's agent waits on, or its last message |
 | `f` | toggle a details window that **follows the row at point** (same content as `v`, updates as you move) |
 | `y` / `!` | allow / always allow the pending permission of a `⚠` row directly (Context shows what it is) |
-| `r` | type a reply and send it to the project's agent without leaving the dashboard |
+| `r` | type a reply and send it to the project's agent without leaving the dashboard (queued if it is busy; offers a new agent if none) |
+| `s` | **start a new task**: type a prompt, a new agent starts on it in the background |
+| `p` | send a **preset** (commit, commit and push, push, pull, status, wrap up) to the project's agent; `C-u p` sends it to several projects at once |
 | `TAB` | jump to the next project where an agent waits on you |
 | `T` | open the latest agent-shell transcript |
 | `c` | mark **completed** (prompts for a note) |
@@ -226,6 +228,38 @@ Then `M-x overmind`. Keys in the dashboard:
 | `w` | toggle showing only projects where an agent is waiting on you |
 | `A` | toggle showing completed/archived |
 | click a column header | sort by it |
+
+### Sending work to agents
+
+`s` starts a new agent in the project and gives it the prompt you type; the
+shell starts in the background (`RET` on the row goes to it). The agent is
+the one agent-shell would start by default, else agent-shell's picker asks.
+
+`p` sends a preset prompt from `overmind-presets` to the project's agent: an
+open shell gets it (a busy one after its current turn, via agent-shell's
+prompt queue), otherwise a new agent starts on it. Anything typed that is
+not a preset name is sent as is. The defaults cover git chores:
+
+| Preset | Asks the agent to |
+|--------|-------------------|
+| commit | commit the uncommitted changes in logical commits, without pushing |
+| commit and push | the same, then push the branch (never force; stop if rejected) |
+| push | push the branch (never force; stop if rejected) |
+| pull | pull with rebase, stopping on conflicts |
+| status | summarize the repo's state and next step, changing nothing |
+| wrap up | commit work in progress and say where things stand |
+
+`C-u p` sends one preset to several projects: those shown with uncommitted
+or unpushed work are proposed, and you edit the list before confirming. The
+agent for new shells is asked once. Agents still ask permission before
+running commands, so the pushes show up as `⚠ perm` rows to approve with `y`.
+
+Customize the list with `M-x customize-option RET overmind-presets`, or:
+
+```elisp
+(add-to-list 'overmind-presets
+             '("changelog" . "Update CHANGELOG.md from the commits since the last tag."))
+```
 
 ### Starting an LLM task
 
