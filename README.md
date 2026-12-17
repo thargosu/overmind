@@ -229,6 +229,25 @@ Then `M-x overmind`. Keys in the dashboard:
 | `A` | toggle showing completed/archived |
 | click a column header | sort by it |
 
+### Watching agents from anywhere
+
+`overmind-watch-mode` (turned on when the dashboard first opens; put
+`(overmind-watch-mode 1)` in your init to have it from startup) adds to every
+mode line how many agents wait on you: `⚠N` blocked on a permission prompt or
+question, `●N` finished a turn you have not looked at yet (a shell counts as
+seen once it is shown in a window). Click it, or bind `overmind-jump`, to go
+to the next one; repeating cycles through them, permission prompts first.
+Mouse-3 opens the dashboard.
+
+Each time an agent starts waiting on you while its shell is not on screen, a
+desktop notification says so (clicking it opens the shell). Turn that off
+with `overmind-watch-notify`.
+
+```elisp
+(overmind-watch-mode 1)
+(global-set-key (kbd "C-c A j") #'overmind-jump)
+```
+
 ### Sending work to agents
 
 `s` starts a new agent in the project and gives it the prompt you type; the

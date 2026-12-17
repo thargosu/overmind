@@ -71,6 +71,7 @@
 (declare-function shell-maker-busy "shell-maker")
 (declare-function agent-shell-buffers "agent-shell")
 (declare-function agent-shell "agent-shell")
+(declare-function notifications-notify "notifications")
 
 (defgroup overmind nil
   "Supervise git projects and LLM tasks."
@@ -1188,6 +1189,178 @@ start one with the text as its first prompt."
                       (overmind--deliver shell text)
                     (overmind--send-new project text (overmind--select-agent))))))
 
+;; Watching agents from anywhere ---------------------------------------------
+
+(defcustom overmind-watch-notify t
+  "Non-nil: a desktop notification when an agent starts waiting on you.
+Only for shells not shown in any window at that moment."
+  :type 'boolean)
+
+(defcustom overmind-watch-auto t
+  "Non-nil: opening the dashboard turns on `overmind-watch-mode'."
+  :type 'boolean)
+
+(defvar overmind--watch-timer nil)
+
+(defvar overmind--jump-ring nil
+  "Shells `overmind-jump' cycles through while it is repeated.")
+
+(defvar overmind--watch-lighter ""
+  "Mode-line text of `overmind-watch-mode', recomputed by its timer.")
+(put 'overmind--watch-lighter 'risky-local-variable t)
+
+(defvar overmind--watch-states (make-hash-table :test 'eq :weakness 'key)
+  "Shell buffer -> its state at the previous tick.")
+
+(defvar overmind--watch-seen (make-hash-table :test 'eq :weakness 'key)
+  "Shell buffer -> when it was last shown in a window (float time).")
+
+(defun overmind--shell-project-name (buf)
+  "A short project name for shell BUF: its working directory's name."
+  (file-name-nondirectory
+   (directory-file-name (buffer-local-value 'default-directory buf))))
+
+(defun overmind--shell-unseen-p (buf)
+  "Non-nil if ready shell BUF finished its turn after you last saw it."
+  (let ((seen (gethash buf overmind--watch-seen))
+        (time (overmind--shell-time buf)))
+    (or (null seen)
+        (and time (> (float-time time) seen)))))
+
+(defun overmind--waiting-shells ()
+  "Shells waiting on you, as (BUFFER . KIND), KIND `blocked' or `ready'.
+Blocked ones first.  A ready shell counts until you have looked at it
+since its turn ended."
+  (when (fboundp 'agent-shell-buffers)
+    (let (blocked ready)
+      (dolist (b (agent-shell-buffers))
+        (pcase (overmind--shell-state b)
+          ('blocked (push (cons b 'blocked) blocked))
+          ('ready (when (overmind--shell-unseen-p b)
+                    (push (cons b 'ready) ready)))))
+      (append (nreverse blocked) (nreverse ready)))))
+
+(defun overmind--notify (title body buf)
+  "Show a desktop notification TITLE / BODY; clicking it opens BUF."
+  (condition-case nil
+      (progn
+        (require 'notifications)
+        (notifications-notify
+         :app-name "Emacs overmind" :title title :body body
+         :actions '("default" "Open")
+         :on-action (lambda (_id _key)
+                      (when (buffer-live-p buf)
+                        (select-frame-set-input-focus (selected-frame))
+                        (pop-to-buffer buf)))))
+    (error
+     (if (executable-find "notify-send")
+         (call-process "notify-send" nil 0 nil "-a" "Emacs overmind" title body)
+       (message "%s: %s" title body)))))
+
+(defun overmind--watch-notify (buf state)
+  "Notify that shell BUF just entered STATE, unless it is on screen."
+  (unless (get-buffer-window buf 'visible)
+    (let ((name (overmind--shell-project-name buf)))
+      (pcase state
+        ('blocked
+         (overmind--notify (format "%s needs you" name)
+                           (or (overmind--question-summary buf)
+                               "The agent asks for permission")
+                           buf))
+        ('ready
+         (overmind--notify
+          (format "%s: your move" name)
+          (or (overmind--first-line
+               (overmind--last-agent-message
+                (ignore-errors (buffer-local-value 'agent-shell--transcript-file buf))))
+              "The agent finished its turn")
+          buf))))))
+
+(defun overmind--watch-tick ()
+  "Note what is on screen, notify state changes, update the indicator."
+  (when (fboundp 'agent-shell-buffers)
+    (let ((now (float-time)))
+      (dolist (b (agent-shell-buffers))
+        (when (get-buffer-window b 'visible)
+          (puthash b now overmind--watch-seen))
+        (let ((state (overmind--shell-state b))
+              (before (gethash b overmind--watch-states 'unknown)))
+          (unless (eq state before)
+            (puthash b state overmind--watch-states)
+            ;; Only real transitions: not shells first met by this tick.
+            (when (and overmind-watch-notify (not (eq before 'unknown))
+                       (memq state '(blocked ready)))
+              (overmind--watch-notify b state)))))))
+  (let* ((waiting (overmind--waiting-shells))
+         (nblocked (seq-count (lambda (w) (eq (cdr w) 'blocked)) waiting))
+         (nready (- (length waiting) nblocked))
+         (text (string-join
+                (delq nil
+                      (list (when (> nblocked 0)
+                              (propertize (format "⚠%d" nblocked) 'face 'overmind-blocked))
+                            (when (> nready 0)
+                              (propertize (format "●%d" nready) 'face 'overmind-waiting))))
+                " ")))
+    (unless (equal text (substring-no-properties overmind--watch-lighter))
+      (setq overmind--watch-lighter
+            (if (string-empty-p text) ""
+              (propertize (concat " " text " ")
+                          'help-echo
+                          (concat "Agents waiting on you:\n"
+                                  (mapconcat
+                                   (lambda (w)
+                                     (format "  %s %s" (if (eq (cdr w) 'blocked) "⚠" "●")
+                                             (overmind--shell-project-name (car w))))
+                                   waiting "\n")
+                                  "\nmouse-1: next one   mouse-3: dashboard")
+                          'mouse-face 'mode-line-highlight
+                          'local-map (let ((map (make-sparse-keymap)))
+                                       (define-key map [mode-line mouse-1] #'overmind-jump)
+                                       (define-key map [mode-line mouse-3] #'overmind)
+                                       map))))
+      (force-mode-line-update t))))
+
+(defun overmind-jump ()
+  "Go to the next agent shell waiting on you: permission prompts first,
+then agents that finished a turn you have not looked at.  Repeat to
+cycle through them."
+  (interactive)
+  ;; Visiting a shell marks it seen, which drops it from the waiting list;
+  ;; repeated jumps therefore walk the list as it was at the first one.
+  (let* ((ring (if (and (eq last-command 'overmind-jump) overmind--jump-ring)
+                   (seq-filter #'buffer-live-p overmind--jump-ring)
+                 (mapcar #'car (overmind--waiting-shells))))
+         (next (or (cadr (memq (current-buffer) ring)) (car ring))))
+    (setq overmind--jump-ring ring)
+    (if (not next)
+        (message "No agent is waiting on you")
+      (pop-to-buffer next)
+      (puthash next (float-time) overmind--watch-seen)
+      (when-let* ((q (overmind--question-summary next)))
+        (message "%s" q))
+      (overmind--watch-tick))))
+
+;;;###autoload
+(define-minor-mode overmind-watch-mode
+  "Show in every mode line how many agents wait on you, and notify.
+\"⚠N\": N agents blocked on a permission prompt or question.  \"●N\": N
+agents finished a turn you have not looked at yet.  Click it (or run
+`overmind-jump') to go to the next one.  With `overmind-watch-notify', a
+desktop notification announces each new wait for shells not on screen."
+  :global t
+  (when overmind--watch-timer
+    (cancel-timer overmind--watch-timer)
+    (setq overmind--watch-timer nil))
+  (setq global-mode-string
+        (delq 'overmind--watch-lighter (or global-mode-string (list ""))))
+  (when overmind-watch-mode
+    (setq global-mode-string (append global-mode-string '(overmind--watch-lighter)))
+    (setq overmind--watch-timer
+          (run-with-timer 1 (or overmind-live-refresh-interval 3)
+                          #'overmind--watch-tick)))
+  (setq overmind--watch-lighter "")
+  (force-mode-line-update t))
+
 ;; Sending work to agents ------------------------------------------------------
 
 (defvar overmind--prompt-history nil
@@ -1606,6 +1779,10 @@ on the current line, and updates as you move."
     (princ "  u makes it active again.\n")
     (princ "S attention-only   w agent waiting on you   A show archived\n")
     (princ "P pull+rebase all (C-u = dry run)   W web server (C-u = export)\n")
+    (princ "\nAnywhere in Emacs (overmind-watch-mode, on once the dashboard opened):\n")
+    (princ "  the mode line shows ⚠N agents blocked on you, ●N finished a turn\n")
+    (princ "  you have not seen; click it or M-x overmind-jump to go to the next.\n")
+    (princ "  A desktop notification announces each one not on screen.\n")
     (princ "U agent usage: plan limits (also in the mode line, amber from 75%,\n")
     (princ "  red from 90%), tokens and API value by project and model\n")))
 
@@ -1760,6 +1937,8 @@ Runs asynchronously; the dashboard refreshes when it finishes."
         (overmind-mode))
       (overmind--refresh))
     (overmind--start-timer)
+    (when (and overmind-watch-auto (not overmind-watch-mode))
+      (overmind-watch-mode 1))
     (pop-to-buffer-same-window buf)))
 
 (provide 'overmind)
