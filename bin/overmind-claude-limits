@@ -1,0 +1,119 @@
+#!/usr/bin/env node
+// Print Claude plan usage limits (5-hour, weekly, per-model) as JSON.
+//
+// Asks Claude Code itself, through the Claude Agent SDK, for the data
+// behind its /usage screen.  No prompt is sent and no session is saved:
+// the SDK starts Claude Code, answers one control request and exits.
+//
+// The SDK method is experimental and its name is expected to change, so it
+// is looked up by prefix; any failure prints {"error": "..."} and exits 0
+// so callers can show "unavailable" instead of breaking.
+//
+// The SDK is resolved like any Node package (node_modules next to this
+// script or in a parent directory such as ~/node_modules); set
+// OVERMIND_CLAUDE_SDK to its directory to point elsewhere.
+
+import { createRequire } from "node:module";
+import { pathToFileURL } from "node:url";
+import os from "node:os";
+import path from "node:path";
+
+const TIMEOUT_MS = 30000;
+
+function out(obj) {
+  process.stdout.write(JSON.stringify(obj) + "\n");
+}
+
+async function loadSdk() {
+  const candidates = [];
+  if (process.env.OVERMIND_CLAUDE_SDK) candidates.push(process.env.OVERMIND_CLAUDE_SDK);
+  candidates.push("@anthropic-ai/claude-agent-sdk");
+  candidates.push(path.join(os.homedir(), "node_modules", "@anthropic-ai", "claude-agent-sdk"));
+  const require = createRequire(import.meta.url);
+  for (const c of candidates) {
+    try {
+      const resolved = require.resolve(c.startsWith("/") ? path.join(c, "sdk.mjs") : c);
+      return await import(pathToFileURL(resolved).href);
+    } catch (_) { /* try the next one */ }
+  }
+  throw new Error("Claude Agent SDK not found (npm i @anthropic-ai/claude-agent-sdk)");
+}
+
+function usageMethod(q) {
+  for (let o = q; o; o = Object.getPrototypeOf(o)) {
+    for (const name of Object.getOwnPropertyNames(o)) {
+      if (/^(get)?usage/i.test(name) && typeof q[name] === "function") return name;
+    }
+  }
+  return null;
+}
+
+const epoch = (iso) => (iso ? Math.floor(Date.parse(iso) / 1000) : null);
+
+// Normalize to [{label, percent, resets_at (epoch s), severity}].  Prefer
+// the server's generic `limits` list (new kinds show up without code
+// changes); fall back to the fixed five_hour / seven_day fields.
+function windows(rl) {
+  if (!rl) return [];
+  if (Array.isArray(rl.limits) && rl.limits.length) {
+    return rl.limits.map((l) => {
+      const scope = l.scope?.model?.display_name || l.scope?.surface || null;
+      const label = l.kind === "session" ? "5h"
+        : l.kind === "weekly_all" ? "week"
+        : scope ? `${scope} week`
+        : String(l.kind || "limit").replace(/_/g, " ");
+      return {
+        label,
+        percent: l.percent_precise ?? l.percent ?? null,
+        resets_at: epoch(l.resets_at),
+        severity: l.severity || null,
+      };
+    });
+  }
+  const pick = [["five_hour", "5h"], ["seven_day", "week"],
+                ["seven_day_opus", "Opus week"], ["seven_day_sonnet", "Sonnet week"]];
+  return pick.filter(([k]) => rl[k]).map(([k, label]) => ({
+    label,
+    percent: rl[k].utilization_precise ?? rl[k].utilization,
+    resets_at: epoch(rl[k].resets_at),
+    severity: null,
+  }));
+}
+
+async function main() {
+  const { query } = await loadSdk();
+  let release;
+  const idle = new Promise((resolve) => { release = resolve; });
+  // A prompt stream that never yields: the session stays open, unused.
+  async function* noPrompt() { await idle; }
+  const q = query({
+    prompt: noPrompt(),
+    options: { persistSession: false, settingSources: [], cwd: os.tmpdir() },
+  });
+  const timer = setTimeout(() => {
+    out({ error: "timed out" });
+    release();
+    try { q.close(); } catch (_) {}
+    process.exit(0);
+  }, TIMEOUT_MS);
+  try {
+    const name = usageMethod(q);
+    if (!name) throw new Error("this SDK version has no usage request");
+    const u = await q[name]({ skipBehaviors: true });
+    out({
+      subscription: u.subscription_type ?? null,
+      available: !!u.rate_limits_available,
+      windows: windows(u.rate_limits),
+      fetched_at: Math.floor(Date.now() / 1000),
+    });
+  } finally {
+    clearTimeout(timer);
+    release();
+    try { q.close(); } catch (_) {}
+  }
+}
+
+main().then(
+  () => process.exit(0),
+  (err) => { out({ error: String(err && err.message || err) }); process.exit(0); },
+);

@@ -15,6 +15,7 @@ No third-party dependencies.
 
 import argparse
 import concurrent.futures
+import datetime
 import hashlib
 import json
 import os
@@ -39,6 +40,7 @@ CLAUDE_PROJECTS = os.path.expanduser("~/.claude/projects")
 CACHE_FILE = os.path.join(
     os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
     "overmind", "scan-cache.json")
+USAGE_CACHE_FILE = os.path.join(os.path.dirname(CACHE_FILE), "usage-cache.json")
 CACHE_VERSION = 1
 WORKERS = 8           # repos scanned in parallel (git runs as subprocesses)
 
@@ -214,10 +216,10 @@ def git_status(repo):
 # they are parsed incrementally: the cache keeps, per file, the byte offset
 # parsed so far and the parser state, and each scan only reads new bytes.
 
-def load_cache():
+def load_cache(path=None):
     cache = {"version": CACHE_VERSION, "files": {}}
     try:
-        with open(CACHE_FILE) as fh:
+        with open(path or CACHE_FILE) as fh:
             stored = json.load(fh)
         if stored.get("version") == CACHE_VERSION:
             cache = stored
@@ -227,16 +229,18 @@ def load_cache():
     return cache
 
 
-def save_cache(cache):
-    """Write the cache, keeping only the entries used by this scan."""
+def save_cache(cache, path=None):
+    """Write the cache, keeping only the entries used by this scan.
+    Each kind of scan has its own cache file, since this prunes."""
+    path = path or CACHE_FILE
     used = cache.pop("used", set())
     cache["files"] = {k: v for k, v in cache["files"].items() if k in used}
     try:
-        os.makedirs(os.path.dirname(CACHE_FILE), exist_ok=True)
-        tmp = CACHE_FILE + ".%d.tmp" % os.getpid()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".%d.tmp" % os.getpid()
         with open(tmp, "w") as fh:
             json.dump(cache, fh)
-        os.replace(tmp, CACHE_FILE)
+        os.replace(tmp, path)
     except OSError:
         pass
 
@@ -601,6 +605,380 @@ def build(roots, max_depth):
 
 
 # ---------------------------------------------------------------------------
+# Agent usage (--usage)
+# ---------------------------------------------------------------------------
+
+# Token history comes from the agents' own local logs, parsed incrementally
+# into hourly buckets {hour: {model: [input, cache_write, cache_write_1h,
+# cache_read, output]}}.  Plan limits come from each agent: Codex logs them
+# with every response; Claude's are asked live (bin/overmind-claude-limits).
+
+USAGE_DAYS = 30
+CODEX_SESSIONS = os.path.expanduser("~/.codex/sessions")
+CLAUDE_CONFIG = os.path.expanduser("~/.claude.json")
+OPENCODE_CONFIG = os.path.expanduser("~/.config/opencode")
+OPENCODE_DATA = os.path.join(
+    os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"),
+    "opencode")
+CLAUDE_LIMITS = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                             "overmind-claude-limits")
+LIMITS_TIMEOUT = 30
+# Price keys (USD per million tokens) in ~/.claude.json, in bucket order.
+PRICE_KEYS = ("inputTokens", "promptCacheWriteTokens",
+              "promptCacheWrite1hTokens", "promptCacheReadTokens",
+              "outputTokens")
+
+
+def _iso_epoch(ts):
+    try:
+        return int(datetime.datetime.fromisoformat(
+            ts.replace("Z", "+00:00")).timestamp())
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
+def _bucket_add(hours, t, model, vec):
+    row = hours.setdefault(str(t // 3600), {}).setdefault(model, [0] * 5)
+    for i, v in enumerate(vec):
+        row[i] += v
+
+
+def _claude_usage_init():
+    # cur: the message being read; its usage repeats on each content-block
+    # line, so it is only added once the next message starts.
+    return {"hours": {}, "ids": [], "cur": None, "cwd": None, "last": None}
+
+
+def _claude_commit(st):
+    cur = st["cur"]
+    if cur:
+        _bucket_add(st["hours"], cur["t"], cur["model"], cur["vec"])
+        st["cur"] = None
+
+
+def _claude_usage_step(st, raw):
+    if st["cwd"] is None and '"cwd"' in raw:
+        try:
+            st["cwd"] = json.loads(raw).get("cwd")
+        except ValueError:
+            pass
+    if '"usage"' not in raw or '"assistant"' not in raw:
+        return
+    try:
+        d = json.loads(raw)
+    except ValueError:
+        return
+    msg = d.get("message") or {}
+    u, model = msg.get("usage"), msg.get("model")
+    t = _iso_epoch(d.get("timestamp"))
+    if d.get("type") != "assistant" or not u or not model or t is None:
+        return
+    if model.startswith("<"):            # <synthetic> local messages
+        return
+    w1h = (u.get("cache_creation") or {}).get("ephemeral_1h_input_tokens") or 0
+    vec = [u.get("input_tokens") or 0,
+           max(0, (u.get("cache_creation_input_tokens") or 0) - w1h), w1h,
+           u.get("cache_read_input_tokens") or 0, u.get("output_tokens") or 0]
+    mid = msg.get("id") or d.get("requestId")
+    cur = st["cur"]
+    if cur and mid and cur["id"] == mid:
+        cur["vec"] = [max(a, b) for a, b in zip(cur["vec"], vec)]
+        return
+    if mid in st["ids"]:
+        return
+    _claude_commit(st)
+    if mid:
+        st["ids"].append(mid)
+        del st["ids"][:-64]
+    st["cur"] = {"id": mid, "t": t, "model": model, "vec": vec}
+    st["last"] = max(st["last"] or 0, t)
+
+
+def _codex_usage_init():
+    return {"hours": {}, "total": None, "model": None, "cwd": None,
+            "limits": None, "limits_t": None, "last": None}
+
+
+def _codex_usage_step(st, raw):
+    if not any(k in raw for k in ('"token_count"', '"session_meta"',
+                                  '"turn_context"', '"thread_settings')):
+        return
+    try:
+        d = json.loads(raw)
+    except ValueError:
+        return
+    p = d.get("payload") or {}
+    t = _iso_epoch(d.get("timestamp"))
+    if d.get("type") == "session_meta":
+        st["cwd"] = st["cwd"] or p.get("cwd")
+    elif d.get("type") == "turn_context":
+        st["model"] = p.get("model") or st["model"]
+        st["cwd"] = st["cwd"] or p.get("cwd")
+    elif p.get("type") == "thread_settings_applied":
+        st["model"] = (p.get("thread_settings") or {}).get("model") or st["model"]
+    elif p.get("type") == "token_count" and t is not None:
+        if p.get("rate_limits"):
+            st["limits"], st["limits_t"] = p["rate_limits"], t
+        tot = ((p.get("info") or {}).get("total_token_usage")) or None
+        if not tot:
+            return
+        cached = tot.get("cached_input_tokens") or 0
+        now = [max(0, (tot.get("input_tokens") or 0) - cached),
+               tot.get("cache_write_input_tokens") or 0, 0, cached,
+               tot.get("output_tokens") or 0]
+        prev = st["total"] or [0] * 5
+        delta = [max(0, a - b) for a, b in zip(now, prev)]
+        st["total"] = now
+        if any(delta):
+            _bucket_add(st["hours"], t, st["model"] or "codex", delta)
+            st["last"] = max(st["last"] or 0, t)
+
+
+def _recent_files(top, since, suffix=".jsonl"):
+    found = []
+    for dirpath, _dirs, files in os.walk(top):
+        for f in files:
+            if f.endswith(suffix):
+                path = os.path.join(dirpath, f)
+                try:
+                    if os.path.getmtime(path) >= since:
+                        found.append(path)
+                except OSError:
+                    pass
+    return found
+
+
+def _claude_prices():
+    try:
+        with open(CLAUDE_CONFIG) as fh:
+            return json.load(fh).get("additionalModelCostsCache") or {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _price_for(prices, model):
+    return prices.get(model) or prices.get(re.sub(r"-\d{8}$", "", model))
+
+
+def _cost(prices, model, vec):
+    pr = _price_for(prices, model) if prices else None
+    if not pr:
+        return None
+    return sum(v * (pr.get(k) or 0) for v, k in zip(vec, PRICE_KEYS)) / 1e6
+
+
+def _window_label(minutes):
+    if not minutes:
+        return "limit"
+    if minutes == 10080:
+        return "week"
+    if minutes % 1440 == 0:
+        return "%dd" % (minutes // 1440)
+    return "%dh" % (minutes // 60) if minutes % 60 == 0 else "%dm" % minutes
+
+
+def _codex_limits(rl, as_of, now):
+    if not rl:
+        return None
+    windows = []
+    for key in ("primary", "secondary"):
+        w = rl.get(key)
+        if not w:
+            continue
+        resets = w.get("resets_at")
+        reset_since = bool(resets and resets <= now)
+        windows.append({"label": _window_label(w.get("window_minutes")),
+                        # a window that reset since the last log is unused
+                        "percent": 0 if reset_since else w.get("used_percent"),
+                        "resets_at": None if reset_since else resets,
+                        "severity": None})
+    return {"subscription": rl.get("plan_type"), "available": bool(windows),
+            "windows": windows, "fetched_at": as_of, "source": "log"}
+
+
+def _summarize(name, agent_id, per_file, prices, now):
+    """Fold per-file usage states into the report for one agent."""
+    midnight = int(datetime.datetime.now().replace(
+        hour=0, minute=0, second=0, microsecond=0).timestamp())
+    starts = {"5h": now - 5 * 3600, "today": midnight,
+              "7d": now - 7 * 86400, "30d": now - USAGE_DAYS * 86400}
+    win = {k: {"tokens": 0, "cache_read": 0, "cost": None} for k in starts}
+    daily, models, projects = {}, {}, {}
+    last = None
+
+    def add(acc, vec, cost):
+        acc["tokens"] += vec[0] + vec[1] + vec[2] + vec[4]
+        acc["cache_read"] += vec[3]
+        if cost is not None:
+            acc["cost"] = (acc["cost"] or 0) + cost
+
+    for st, cwd in per_file:
+        last = max(last or 0, st.get("last") or 0) or last
+        for hour, by_model in st["hours"].items():
+            t = int(hour) * 3600
+            if t < starts["30d"] - 3600:
+                continue
+            day = datetime.date.fromtimestamp(t).isoformat()
+            for model, vec in by_model.items():
+                cost = _cost(prices, model, vec)
+                for k, start in starts.items():
+                    if t + 3600 > start:
+                        add(win[k], vec, cost)
+                add(daily.setdefault(day, {"date": day, "tokens": 0,
+                                           "cache_read": 0, "cost": None}),
+                    vec, cost)
+                if t + 3600 > starts["7d"]:
+                    add(models.setdefault(model, {"model": model, "tokens": 0,
+                                                  "cache_read": 0, "cost": None}),
+                        vec, cost)
+                    key = cwd or "?"
+                    add(projects.setdefault(key, {
+                        "path": cwd, "name": os.path.basename(cwd) if cwd else "?",
+                        "tokens": 0, "cache_read": 0, "cost": None}), vec, cost)
+
+    rank = lambda r: (r["cost"] or 0, r["tokens"])
+    return {
+        "id": agent_id,
+        "name": name,
+        "last_active": last,
+        "windows": win,
+        "daily": [daily[d] for d in sorted(daily)][-14:],
+        "models": sorted(models.values(), key=rank, reverse=True),
+        "projects": sorted(projects.values(), key=rank, reverse=True)[:12],
+        "limits": None,
+    }
+
+
+def _start_claude_limits():
+    if not os.path.exists(CLAUDE_LIMITS):
+        return None
+    try:
+        return subprocess.Popen([CLAUDE_LIMITS], stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, text=True)
+    except OSError:
+        return None
+
+
+def _finish_claude_limits(proc):
+    if proc is None:
+        return None
+    try:
+        out, _ = proc.communicate(timeout=LIMITS_TIMEOUT)
+        doc = json.loads(out.strip().splitlines()[-1])
+    except (subprocess.TimeoutExpired, ValueError, IndexError):
+        proc.kill()
+        return None
+    if doc.get("error"):
+        return {"available": False, "error": doc["error"], "windows": []}
+    doc["source"] = "live"
+    return doc
+
+
+def usage(limits=True):
+    now = int(time.time())
+    since = now - USAGE_DAYS * 86400
+    # Ask Claude for its plan limits while the logs are being read.
+    proc = _start_claude_limits() if limits else None
+    cache = load_cache(USAGE_CACHE_FILE)
+    agents = []
+
+    claude_files = _recent_files(CLAUDE_PROJECTS, since)
+    if claude_files:
+        per_file = []
+        for path in claude_files:
+            st, _ = parse_incremental(cache, path, "claude-usage",
+                                      _claude_usage_init, _claude_usage_step)
+            st = json.loads(json.dumps(st))       # finish on a copy
+            _claude_commit(st)
+            per_file.append((st, st["cwd"]))
+        agents.append(_summarize("Claude Code", "claude", per_file,
+                                 _claude_prices(), now))
+
+    codex_files = _recent_files(CODEX_SESSIONS, since)
+    if codex_files or os.path.isdir(CODEX_SESSIONS):
+        per_file, newest = [], None
+        for path in codex_files:
+            st, _ = parse_incremental(cache, path, "codex-usage",
+                                      _codex_usage_init, _codex_usage_step)
+            per_file.append((st, st["cwd"]))
+            if st["limits"] and (newest is None or st["limits_t"] > newest["limits_t"]):
+                newest = st
+        if not codex_files:
+            # Older sessions still tell when Codex was last used.
+            try:
+                old = max(_recent_files(CODEX_SESSIONS, 0), key=os.path.getmtime)
+                st, _ = parse_incremental(cache, old, "codex-usage",
+                                          _codex_usage_init, _codex_usage_step)
+                per_file.append(({"hours": {}, "last": st["last"]}, None))
+                newest = st if st["limits"] else None
+            except ValueError:
+                pass
+        rep = _summarize("Codex", "codex", per_file, None, now)
+        if newest:
+            rep["limits"] = _codex_limits(newest["limits"], newest["limits_t"], now)
+        agents.append(rep)
+
+    if os.path.isdir(OPENCODE_CONFIG) or os.path.isdir(OPENCODE_DATA):
+        rep = _summarize("opencode", "opencode", [], None, now)
+        rep["note"] = ("sessions found; usage not read yet"
+                       if os.path.isdir(OPENCODE_DATA) else "configured, never used")
+        agents.append(rep)
+
+    save_cache(cache, USAGE_CACHE_FILE)
+    claude_limits = _finish_claude_limits(proc)
+    for a in agents:
+        if a["id"] == "claude":
+            a["limits"] = claude_limits
+    return {"generated": now, "agents": agents}
+
+
+def _fmt_tokens(n):
+    for unit, size in (("G", 1e9), ("M", 1e6), ("k", 1e3)):
+        if n >= size:
+            return "%.1f%s" % (n / size, unit)
+    return str(n)
+
+
+def _fmt_limit(w, now):
+    pct = w.get("percent")
+    s = "%s %s" % (w["label"], "?" if pct is None else "%d%%" % round(pct))
+    if w.get("resets_at"):
+        s += " (resets in %s)" % human_age(2 * now - w["resets_at"], now)
+    return s
+
+
+def render_usage_text(doc):
+    now = doc["generated"]
+    for a in doc["agents"]:
+        last = human_age(a["last_active"], now) if a["last_active"] else None
+        print("%s  (last used %s)" % (a["name"], (last + " ago" if last != "now" else last)
+                                      if last else "never"))
+        lim = a.get("limits")
+        if lim and lim.get("windows"):
+            print("  limits: " + " · ".join(_fmt_limit(w, now) for w in lim["windows"])
+                  + ("  [%s]" % lim["subscription"] if lim.get("subscription") else ""))
+        elif lim and lim.get("error"):
+            print("  limits: unavailable (%s)" % lim["error"])
+        if a.get("note"):
+            print("  " + a["note"])
+            continue
+        cells = []
+        for k in ("5h", "today", "7d", "30d"):
+            w = a["windows"][k]
+            c = "%s %s" % (k, _fmt_tokens(w["tokens"]))
+            if w["cost"] is not None:
+                c += " ($%.0f)" % w["cost"]
+            cells.append(c)
+        print("  tokens: " + " · ".join(cells))
+        if a["projects"]:
+            print("  top projects (7d): " + ", ".join(
+                "%s %s" % (p["name"], ("$%.0f" % p["cost"]) if p["cost"] is not None
+                           else _fmt_tokens(p["tokens"]))
+                for p in a["projects"][:5]))
+        print()
+
+
+# ---------------------------------------------------------------------------
 # Text rendering (for CLI / debugging)
 # ---------------------------------------------------------------------------
 
@@ -705,6 +1083,10 @@ def main():
                     help="mark a project's status instead of scanning")
     ap.add_argument("--status", choices=VALID_STATUS,
                     help="status to set with --mark (active clears the entry)")
+    ap.add_argument("--usage", action="store_true",
+                    help="report agent usage (tokens, cost, plan limits) instead")
+    ap.add_argument("--no-limits", action="store_true",
+                    help="with --usage, skip asking Claude for its plan limits")
     ap.add_argument("--note", default="",
                     help="optional note to store with --mark")
     args = ap.parse_args()
@@ -713,6 +1095,15 @@ def main():
         if not args.status:
             ap.error("--mark requires --status")
         print(set_status(args.mark, args.status, args.note))
+        return
+
+    if args.usage:
+        doc = usage(limits=not args.no_limits)
+        if args.text:
+            render_usage_text(doc)
+        else:
+            json.dump(doc, sys.stdout, indent=2 if args.pretty else None)
+            sys.stdout.write("\n")
         return
 
     roots = load_roots(args.root)

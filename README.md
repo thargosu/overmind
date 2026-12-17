@@ -15,6 +15,7 @@ backed by a dependency-free JSON scanner that a web dashboard can reuse.
 | `bin/overmind-scan` | Scans monitored roots, emits project status as JSON (or a text table). Pure Python 3, no dependencies. |
 | `bin/overmind-pull` | Safely fetches and updates the default branch of every repo with a remote. |
 | `bin/overmind-web` | Serves (or exports) a mobile-friendly HTML dashboard from the same scan data. |
+| `bin/overmind-claude-limits` | Asks Claude Code for your plan limits (5-hour, weekly), as JSON. Node, uses the Claude Agent SDK. |
 | `overmind.el` | Emacs `tabulated-list` dashboard that renders the scan and lets you act on any project. |
 
 ## Monitored roots
@@ -148,12 +149,43 @@ From Emacs, on the project's line: `c` complete · `x` archive · `u`
 reactivate · `A` show/hide completed+archived. Marking prompts for an
 optional note shown in the Status column.
 
+## Agent usage
+
+How much of each agent you are using, so a context switch can also take
+budget into account. `bin/overmind-scan --usage` (add `--text` for a
+readable report) gathers, per agent:
+
+- **Plan limits**: percent used of the 5-hour and weekly windows (and any
+  per-model window) with reset times. Claude's are asked live through
+  `bin/overmind-claude-limits`, which starts Claude Code via the Claude
+  Agent SDK, sends no prompt, saves no session, and returns in about a
+  second (`--no-limits` skips it). Codex logs its limits with every
+  response, so they are read from its newest session (and shown as 0% once
+  a window has reset since).
+- **Tokens** over the last 5 hours, today, 7 days and 30 days, from the
+  agents' own logs (`~/.claude/projects`, `~/.codex/sessions`), parsed
+  incrementally into `~/.cache/overmind/usage-cache.json`. Cache reads are
+  counted apart, since they dwarf everything else.
+- **API value** for Claude: what those tokens would cost at API prices
+  (prices from Claude Code's own cache in `~/.claude.json`). On a
+  subscription nothing is billed; it is the most comparable measure of how
+  hard each project and model works.
+- The busiest projects and models of the last 7 days, and a 14-day trend.
+
+Agents that are configured but never used (opencode here) are listed as such.
+
+In Emacs the dashboard's mode line shows the plan limits of agents used in
+the last week (`Claude 5h 28% · wk 25%`, amber from 75%, red from 90%), and
+`U` opens the full report (`g` there asks for fresh limits). Limits are
+asked at most every `overmind-usage-limits-interval` seconds (120).
+
 ## CLI
 
 ```sh
 bin/overmind-scan --text          # human table
 bin/overmind-scan --pretty        # pretty JSON
 bin/overmind-scan --root ~/work   # add a root for this run
+bin/overmind-scan --usage --text  # agent usage: plan limits, tokens, API value
 ```
 
 ## Emacs
@@ -189,6 +221,7 @@ Then `M-x overmind`. Keys in the dashboard:
 | `u` | reactivate (clear completed/archived) |
 | `P` | safely pull+rebase all repos (`C-u P` = dry run) |
 | `W` | start web server (`C-u W` = export static HTML) |
+| `U` | agent usage: plan limits, tokens and API value by project and model |
 | `S` | toggle attention-only ↔ all active |
 | `w` | toggle showing only projects where an agent is waiting on you |
 | `A` | toggle showing completed/archived |
@@ -204,13 +237,6 @@ you can launch your LLM manually). Point it at whatever you use:
 (setq overmind-llm-function
       (lambda (project) (agent-shell)))   ; default-directory is already set
 ```
-
-## A web dashboard (optional, later)
-
-`overmind-scan`'s JSON is the single source of truth. A static page that
-polls `overmind-scan` (via a tiny `http.server` wrapper or cron-written
-`status.json`) would render the same data in a browser with zero changes to
-the scanner. Not built yet — ask if you want it.
 
 ## License
 

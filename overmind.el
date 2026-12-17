@@ -114,6 +114,12 @@ already bound to the project path when it runs."
 The dashboard is only redrawn when it is visible and something changed."
   :type '(choice (const :tag "Off" nil) number))
 
+(defcustom overmind-usage-limits-interval 120
+  "Minimum seconds between two requests for Claude's plan limits.
+Token counts come from local logs and refresh with every scan; the plan
+limits need a short request to Claude Code (bin/overmind-claude-limits)."
+  :type 'integer)
+
 (defcustom overmind-terminal-function
   (cond ((fboundp 'vterm) (lambda () (vterm)))
         ((fboundp 'eat) (lambda () (eat)))
@@ -153,6 +159,17 @@ The dashboard is only redrawn when it is visible and something changed."
 (defvar-local overmind--generated nil
   "Unix time the current data was generated.")
 
+(defconst overmind--usage-buffer "*overmind-usage*")
+
+(defvar overmind--usage nil
+  "Last `overmind-scan --usage' document (a plist), or nil.")
+
+(defvar overmind--usage-process nil
+  "The running usage scan, if any.")
+
+(defvar overmind--usage-limits-time nil
+  "When Claude's plan limits were last asked (a float time), or nil.")
+
 ;; Data ----------------------------------------------------------------------
 
 (defvar-local overmind--scan-process nil
@@ -175,6 +192,44 @@ The dashboard is only redrawn when it is visible and something changed."
           (json-key-type 'keyword))
       (json-read))))
 
+(defun overmind--json-process (name command callback &optional global)
+  "Run COMMAND in the background; call CALLBACK with its parsed JSON output.
+NAME names the process.  CALLBACK runs in the buffer current now, and
+only if it is still live, unless GLOBAL: then it runs regardless.
+Returns the process; deleting it cancels the callback silently."
+  (let* ((origin (unless global (current-buffer)))
+         (out (generate-new-buffer (format " *%s*" name)))
+         (err (generate-new-buffer (format " *%s-err*" name)))
+         (proc
+          (make-process
+           :name name :buffer out :stderr err :noquery t
+           :connection-type 'pipe
+           :command command
+           :sentinel
+           (lambda (proc _event)
+             (unless (process-live-p proc)
+               (unwind-protect
+                   (cond
+                    ;; Cancelled (e.g. by a newer run): drop silently.
+                    ((eq (process-status proc) 'signal) nil)
+                    ((not (zerop (process-exit-status proc)))
+                     (message "%s failed (%s): %s" name
+                              (process-exit-status proc)
+                              (with-current-buffer err
+                                (string-trim (buffer-string)))))
+                    ((or global (buffer-live-p origin))
+                     (let ((doc (with-current-buffer out (overmind--parse-json))))
+                       (if global
+                           (funcall callback doc)
+                         (with-current-buffer origin
+                           (funcall callback doc))))))
+                 (kill-buffer out)
+                 (when (buffer-live-p err) (kill-buffer err))))))))
+    ;; The stderr pipe gets its own process; it must not query on exit either.
+    (when-let* ((errproc (get-buffer-process err)))
+      (set-process-query-on-exit-flag errproc nil))
+    proc))
+
 (defun overmind--scan-async (callback)
   "Run overmind-scan in the background; call CALLBACK with the parsed doc.
 CALLBACK runs in the buffer that started the scan, if still live.  A
@@ -184,36 +239,10 @@ scan already running for this buffer is cancelled: the newest wins."
                 overmind-scan-program))
   (when (process-live-p overmind--scan-process)
     (delete-process overmind--scan-process))
-  (let* ((dash (current-buffer))
-         (out (generate-new-buffer " *overmind-scan*"))
-         (err (generate-new-buffer " *overmind-scan-err*"))
-         (proc
-          (make-process
-           :name "overmind-scan" :buffer out :stderr err :noquery t
-           :connection-type 'pipe
-           :command (cons overmind-scan-program (overmind--scan-args))
-           :sentinel
-           (lambda (proc _event)
-             (unless (process-live-p proc)
-               (unwind-protect
-                   (cond
-                    ;; Cancelled by a newer scan: drop silently.
-                    ((eq (process-status proc) 'signal) nil)
-                    ((not (zerop (process-exit-status proc)))
-                     (message "overmind-scan failed (%s): %s"
-                              (process-exit-status proc)
-                              (with-current-buffer err
-                                (string-trim (buffer-string)))))
-                    ((buffer-live-p dash)
-                     (let ((doc (with-current-buffer out (overmind--parse-json))))
-                       (with-current-buffer dash
-                         (funcall callback doc)))))
-                 (kill-buffer out)
-                 (when (buffer-live-p err) (kill-buffer err))))))))
-    ;; The stderr pipe gets its own process; it must not query on exit either.
-    (when-let* ((errproc (get-buffer-process err)))
-      (set-process-query-on-exit-flag errproc nil))
-    (setq overmind--scan-process proc)))
+  (setq overmind--scan-process
+        (overmind--json-process
+         "overmind-scan" (cons overmind-scan-program (overmind--scan-args))
+         callback)))
 
 (defun overmind--idle-string (days)
   "Human-readable idle time from DAYS (a number or nil)."
@@ -433,6 +462,7 @@ with no arguments after the redraw."
      (setq overmind--projects (plist-get doc :projects))
      (overmind--render)
      (when then (funcall then))))
+  (overmind--usage-refresh)
   (overmind--update-summary))
 
 ;; Live agent-shell state ------------------------------------------------------
@@ -474,7 +504,11 @@ with no arguments after the redraw."
       (when (get-buffer-window buf 'visible)
         (with-current-buffer buf
           (unless (equal (overmind--live-signature) overmind--live-signature)
-            (overmind--render)))))))
+            (overmind--render)))
+        (when (and overmind--usage-limits-time
+                   (> (- (float-time) overmind--usage-limits-time)
+                      overmind-usage-limits-interval))
+          (overmind--usage-refresh))))))
 
 (defun overmind--start-timer ()
   "Start the live redraw timer unless it runs already or is disabled."
@@ -506,6 +540,266 @@ SHOWN and TOTAL default to the counts of the last redraw."
                   "?")
                 (if (process-live-p overmind--scan-process) " · scanning…" "")))
   (force-mode-line-update))
+
+;; Agent usage ---------------------------------------------------------------
+
+(defun overmind--usage-refresh (&optional force)
+  "Re-read agent usage in the background, then redraw what shows it.
+Claude's plan limits are asked at most every
+`overmind-usage-limits-interval' seconds unless FORCE; in between, the
+previous answer is kept."
+  (unless (process-live-p overmind--usage-process)
+    (let* ((ask (or force
+                    (not overmind--usage-limits-time)
+                    (> (- (float-time) overmind--usage-limits-time)
+                       overmind-usage-limits-interval)))
+           (args (append '("--usage") (unless ask '("--no-limits")))))
+      (when ask (setq overmind--usage-limits-time (float-time)))
+      (setq overmind--usage-process
+            (overmind--json-process
+             "overmind-usage" (cons overmind-scan-program args)
+             (lambda (doc)
+               (unless ask
+                 (overmind--usage-keep-limits doc overmind--usage))
+               (setq overmind--usage doc)
+               (overmind--usage-redisplay))
+             'global)))))
+
+(defun overmind--usage-keep-limits (doc old)
+  "Copy live plan limits from OLD into DOC for agents DOC lacks them for."
+  (dolist (a (plist-get doc :agents))
+    (unless (plist-get a :limits)
+      (when-let* ((prev (seq-find (lambda (o) (equal (plist-get o :id)
+                                                     (plist-get a :id)))
+                                  (plist-get old :agents))))
+        (plist-put a :limits (plist-get prev :limits))))))
+
+(defun overmind--usage-redisplay ()
+  "Refresh the dashboard's mode line and the usage buffer, if shown."
+  (when-let* ((dash (get-buffer "*overmind*")))
+    (with-current-buffer dash (overmind--update-summary)))
+  (when-let* ((buf (get-buffer overmind--usage-buffer)))
+    (with-current-buffer buf (overmind--usage-insert))))
+
+(defun overmind--duration-string (secs)
+  "Short duration of SECS seconds: 8m, 3h 10m, 1d 3h."
+  (let ((m (/ (max 0 (round secs)) 60)))
+    (cond ((< m 60) (format "%dm" m))
+          ((< m 1440) (if (zerop (% m 60)) (format "%dh" (/ m 60))
+                        (format "%dh %dm" (/ m 60) (% m 60))))
+          (t (let ((h (/ (% m 1440) 60)))
+               (if (zerop h) (format "%dd" (/ m 1440))
+                 (format "%dd %dh" (/ m 1440) h)))))))
+
+(defun overmind--limit-face (percent)
+  "Face for a plan limit at PERCENT used."
+  (cond ((null percent) 'shadow)
+        ((>= percent 90) 'overmind-blocked)
+        ((>= percent 75) 'warning)
+        (t nil)))
+
+(defun overmind--short-label (label)
+  "Mode-line form of a limit window LABEL."
+  (pcase label ("week" "wk") (_ label)))
+
+(defun overmind--usage-mode-line ()
+  "Compact plan limits for the mode line, e.g. \"Claude 5h 27% · wk 25%\".
+Shows agents used in the last week; besides the 5-hour and weekly
+windows, other windows appear only once half used."
+  (let ((now (float-time)) parts)
+    (dolist (a (plist-get overmind--usage :agents))
+      (let ((wins (plist-get (plist-get a :limits) :windows))
+            (last (plist-get a :last_active)))
+        (when (and wins last (< (- now last) (* 7 86400)))
+          (let ((cells
+                 (delq nil
+                       (mapcar
+                        (lambda (w)
+                          (let ((pct (plist-get w :percent))
+                                (label (plist-get w :label)))
+                            (when (and pct (or (member label '("5h" "week"))
+                                               (>= pct 50)))
+                              (propertize (format "%s %d%%" (overmind--short-label label)
+                                                  (round pct))
+                                          'face (overmind--limit-face pct)))))
+                        wins))))
+            (when cells
+              (push (concat (car (split-string (plist-get a :name))) " "
+                            (mapconcat #'identity cells " · "))
+                    parts))))))
+    (when parts
+      (propertize (mapconcat #'identity (nreverse parts) "  ")
+                  'help-echo "Agent plan limits; U for details"))))
+
+(defun overmind--fmt-tokens (n)
+  "Compact token count N: 605k, 12.1M."
+  (cond ((null n) "-")
+        ((>= n 1e9) (format "%.1fG" (/ n 1e9)))
+        ((>= n 1e6) (format "%.1fM" (/ n 1e6)))
+        ((>= n 1e3) (format "%dk" (round (/ n 1e3))))
+        (t (format "%d" n))))
+
+(defun overmind--fmt-cost (c)
+  "Dollar amount C, or nil when unknown."
+  (when c (if (< c 10) (format "$%.2f" c) (format "$%d" (round c)))))
+
+(defun overmind--bar (fraction width)
+  "A WIDTH-cell bar filled to FRACTION (0..1)."
+  (let ((n (min width (max 0 (round (* (or fraction 0) width))))))
+    (concat (make-string n ?█) (propertize (make-string (- width n) ?░)
+                                           'face 'shadow))))
+
+(defun overmind--sparkline (values)
+  "One block character per value in VALUES, scaled to the largest."
+  (let ((top (apply #'max 1e-9 values))
+        (blocks "▁▂▃▄▅▆▇█"))
+    (mapconcat (lambda (v)
+                 (if (<= v 0) (propertize "·" 'face 'shadow)
+                   (string (aref blocks (min 7 (floor (* 8 (/ v top))))))))
+               values "")))
+
+(defun overmind--usage-value (row)
+  "What ranks usage ROW: its API-equivalent cost, else its tokens."
+  (or (plist-get row :cost) (plist-get row :tokens) 0))
+
+(defun overmind--usage-insert-limits (limits now)
+  "Insert plan LIMITS bars, NOW being the current time."
+  (let ((wins (plist-get limits :windows)))
+    (cond
+     (wins
+      (dolist (w wins)
+        (let ((pct (plist-get w :percent))
+              (resets (plist-get w :resets_at)))
+          (insert (format "  %-12s " (plist-get w :label))
+                  (overmind--bar (and pct (/ pct 100.0)) 24)
+                  (propertize (format " %3s%%" (if pct (round pct) "?"))
+                              'face (overmind--limit-face pct))
+                  (if resets
+                      (propertize (format "   resets in %s"
+                                          (overmind--duration-string (- resets now)))
+                                  'face 'shadow)
+                    "")
+                  "\n")))
+      (when (equal (plist-get limits :source) "log")
+        (insert (propertize
+                 (format "  (from its log, %s old)\n"
+                         (overmind--duration-string (- now (plist-get limits :fetched_at))))
+                 'face 'shadow))))
+     ((plist-get limits :error)
+      (insert (propertize (format "  plan limits unavailable: %s\n"
+                                  (plist-get limits :error))
+                          'face 'shadow))))))
+
+(defun overmind--usage-insert-ranking (title rows key)
+  "Insert a TITLE section ranking ROWS by usage, labelled by KEY."
+  (when rows
+    (insert "\n  " (propertize title 'face 'bold) "\n")
+    (let ((top (overmind--usage-value (car rows))))
+      (dolist (r rows)
+        (let ((v (overmind--usage-value r)))
+          (insert (format "    %-26s " (truncate-string-to-width
+                                         (or (plist-get r key) "?") 26 nil nil "…"))
+                  (overmind--bar (if (> top 0) (/ v (float top)) 0) 16)
+                  (format "  %7s  %s\n"
+                          (or (overmind--fmt-cost (plist-get r :cost)) "")
+                          (propertize (concat (overmind--fmt-tokens (plist-get r :tokens))
+                                              " tok")
+                                      'face 'shadow))))))))
+
+(defun overmind--usage-insert ()
+  "Render `overmind--usage' into the current buffer."
+  (let ((inhibit-read-only t)
+        (line (line-number-at-pos))
+        (now (float-time)))
+    (erase-buffer)
+    (insert (propertize "Agent usage" 'face 'bold)
+            (propertize
+             (format "   %s   g refresh · q quit\n"
+                     (if overmind--usage
+                         (format-time-string "updated %H:%M:%S"
+                                             (plist-get overmind--usage :generated))
+                       "loading…"))
+             'face 'shadow))
+    (dolist (a (plist-get overmind--usage :agents))
+      (let* ((limits (plist-get a :limits))
+             (last (plist-get a :last_active))
+             (wins (plist-get a :windows)))
+        (insert "\n" (propertize (plist-get a :name) 'face 'overmind-llm)
+                (propertize
+                 (concat (if (plist-get limits :subscription)
+                             (format " · %s" (plist-get limits :subscription))
+                           "")
+                         (format " · last used %s"
+                                 (let ((age (overmind--age-string last)))
+                                   (cond ((null age) "never")
+                                         ((equal age "now") "now")
+                                         (t (concat age " ago"))))))
+                 'face 'shadow)
+                "\n")
+        (overmind--usage-insert-limits limits now)
+        (cond
+         ((plist-get a :note)
+          (insert (propertize (format "  %s\n" (plist-get a :note)) 'face 'shadow)))
+         ((not (plist-get a :daily))
+          (insert (propertize "  no use in the last 30 days\n" 'face 'shadow)))
+         (t
+          (let ((keys '(:5h :today :7d :30d)))
+            (insert (format "  %-12s " "tokens")
+                    (mapconcat (lambda (k)
+                                 (format "%-8s" (overmind--fmt-tokens
+                                                 (plist-get (plist-get wins k) :tokens))))
+                               keys " ")
+                    (propertize "  (5h · today · 7d · 30d)" 'face 'shadow) "\n")
+            (when (plist-get (plist-get wins :30d) :cost)
+              (insert (format "  %-12s " "API value")
+                      (mapconcat (lambda (k)
+                                   (format "%-8s" (or (overmind--fmt-cost
+                                                       (plist-get (plist-get wins k) :cost))
+                                                      "-")))
+                               keys " ")
+                      (propertize "  what it would cost at API prices" 'face 'shadow)
+                      "\n")))
+          (let ((daily (plist-get a :daily)))
+            (when daily
+              (insert (format "  %-12s " "last 14 days")
+                      (overmind--sparkline (mapcar #'overmind--usage-value daily))
+                      (propertize (format "  %s → today"
+                                          (substring (plist-get (car daily) :date) 5))
+                                  'face 'shadow)
+                      "\n")))
+          (overmind--usage-insert-ranking "By project, last 7 days"
+                                          (plist-get a :projects) :name)
+          (overmind--usage-insert-ranking "By model, last 7 days"
+                                          (plist-get a :models) :model)))))
+    (goto-char (point-min))
+    (forward-line (1- line))))
+
+(defvar overmind-usage-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "g") #'overmind-usage-refresh)
+    map)
+  "Keymap for `overmind-usage-mode'.")
+
+(define-derived-mode overmind-usage-mode special-mode "Overmind-Usage"
+  "Major mode for the agent usage report."
+  (setq-local truncate-lines t))
+
+(defun overmind-usage-refresh ()
+  "Re-read agent usage, asking for fresh plan limits."
+  (interactive)
+  (overmind--usage-refresh t)
+  (message "Refreshing agent usage…"))
+
+;;;###autoload
+(defun overmind-usage ()
+  "Show agent usage: plan limits, tokens and API value, by project and model."
+  (interactive)
+  (let ((buf (get-buffer-create overmind--usage-buffer)))
+    (with-current-buffer buf
+      (unless (derived-mode-p 'overmind-usage-mode) (overmind-usage-mode))
+      (overmind--usage-insert))
+    (pop-to-buffer buf)
+    (overmind--usage-refresh)))
 
 ;; Current-row accessors -----------------------------------------------------
 
@@ -1129,7 +1423,9 @@ on the current line, and updates as you move."
     (princ "  attention, is hidden, and shows as DONE with A.  x archive likewise.\n")
     (princ "  u makes it active again.\n")
     (princ "S attention-only   w agent waiting on you   A show archived\n")
-    (princ "P pull+rebase all (C-u = dry run)   W web server (C-u = export)\n")))
+    (princ "P pull+rebase all (C-u = dry run)   W web server (C-u = export)\n")
+    (princ "U agent usage: plan limits (also in the mode line, amber from 75%,\n")
+    (princ "  red from 90%), tokens and API value by project and model\n")))
 
 (defvar overmind--web-process nil
   "Handle to the running overmind-web server, if any.")
@@ -1231,6 +1527,7 @@ Runs asynchronously; the dashboard refreshes when it finishes."
   (define-key map (kbd "u")   #'overmind-reactivate)
   (define-key map (kbd "P")   #'overmind-pull-all)
   (define-key map (kbd "W")   #'overmind-web-serve)
+  (define-key map (kbd "U")   #'overmind-usage)
   (define-key map (kbd "?")   #'overmind-legend))
 
 (define-derived-mode overmind-mode tabulated-list-mode "Overmind"
@@ -1256,6 +1553,7 @@ Runs asynchronously; the dashboard refreshes when it finishes."
   (setq-local mode-line-format
               '("%e " mode-line-buffer-identification
                 "  " (:eval overmind--summary)
+                (:eval (when-let* ((u (overmind--usage-mode-line))) (concat "   " u)))
                 "   " (:propertize "?:legend RET:agent v:question f:follow TAB:next y/!:allow r:reply"
                                    face shadow)))
   (tabulated-list-init-header))
