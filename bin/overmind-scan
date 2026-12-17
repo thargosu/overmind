@@ -77,7 +77,8 @@ def load_roots(cli_roots):
 # ---------------------------------------------------------------------------
 
 def load_state():
-    """Return the status map {realpath: {status, note, since}}."""
+    """Return the project state map {realpath: {status, note, since, resume}}.
+    'resume' ({text, time}) is your own "where I left off" note."""
     if os.path.exists(STATE_FILE):
         try:
             with open(STATE_FILE) as fh:
@@ -102,13 +103,38 @@ def set_status(path, status, note):
         raise SystemExit("status must be one of: " + ", ".join(VALID_STATUS))
     key = os.path.realpath(os.path.expanduser(path))
     state = load_state()
+    entry = state.get(key, {})
     if status == "active":
-        removed = state.pop(key, None)
-        save_state(state)
-        return f"{key}: reactivated" + (" (was " + removed["status"] + ")" if removed else "")
-    state[key] = {"status": status, "note": note or "", "since": int(time.time())}
-    save_state(state)
+        was = entry.get("status")
+        for k in ("status", "note", "since"):
+            entry.pop(k, None)
+        _store_entry(state, key, entry)
+        return f"{key}: reactivated" + (f" (was {was})" if was else "")
+    entry.update({"status": status, "note": note or "", "since": int(time.time())})
+    _store_entry(state, key, entry)
     return f"{key}: {status}" + (f" — {note}" if note else "")
+
+
+def _store_entry(state, key, entry):
+    if entry:
+        state[key] = entry
+    else:
+        state.pop(key, None)
+    save_state(state)
+
+
+def set_resume(path, text):
+    """Set (or, with empty TEXT, clear) a project's "where I left off" note."""
+    key = os.path.realpath(os.path.expanduser(path))
+    state = load_state()
+    entry = state.get(key, {})
+    text = (text or "").strip()
+    if text:
+        entry["resume"] = {"text": text, "time": int(time.time())}
+    else:
+        entry.pop("resume", None)
+    _store_entry(state, key, entry)
+    return f"{key}: " + (f"left off: {text}" if text else "note cleared")
 
 
 # ---------------------------------------------------------------------------
@@ -584,6 +610,7 @@ def build(roots, max_depth):
             "status": entry.get("status", "active"),
             "note": entry.get("note", ""),
             "since": entry.get("since"),
+            "resume": entry.get("resume"),
         }
         info["attention"] = attention(info)
         projects.append(info)
@@ -1087,14 +1114,19 @@ def main():
                     help="report agent usage (tokens, cost, plan limits) instead")
     ap.add_argument("--no-limits", action="store_true",
                     help="with --usage, skip asking Claude for its plan limits")
+    ap.add_argument("--resume", metavar="TEXT",
+                    help='with --mark, set where you left off ("" clears it)')
     ap.add_argument("--note", default="",
                     help="optional note to store with --mark")
     args = ap.parse_args()
 
     if args.mark:
-        if not args.status:
-            ap.error("--mark requires --status")
-        print(set_status(args.mark, args.status, args.note))
+        if not args.status and args.resume is None:
+            ap.error("--mark requires --status and/or --resume")
+        if args.status:
+            print(set_status(args.mark, args.status, args.note))
+        if args.resume is not None:
+            print(set_resume(args.mark, args.resume))
         return
 
     if args.usage:

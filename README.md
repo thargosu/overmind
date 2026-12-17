@@ -145,6 +145,10 @@ bin/overmind-scan --mark ~/dev/myproject --status active   # reactivate (clears 
 bin/overmind-scan --text --all                            # include done/archived
 ```
 
+Your "where I left off" notes live in the same file (`resume`), set with
+`bin/overmind-scan --mark PATH --resume "next: fix the validation"` (`""`
+clears) or `N` in Emacs. Reactivating a project keeps its note.
+
 From Emacs, on the project's line: `c` complete · `x` archive · `u`
 reactivate · `A` show/hide completed+archived. Marking prompts for an
 optional note shown in the Status column.
@@ -218,6 +222,7 @@ Then `M-x overmind`. Keys in the dashboard:
 | `p` | send a **preset** (commit, commit and push, push, pull, status, wrap up) to the project's agent; `C-u p` sends it to several projects at once |
 | `TAB` | jump to the next project where an agent waits on you |
 | `T` | open the latest agent-shell transcript |
+| `N` | **note where you left off** (empty clears); shown as `✎` in Context while newer than the conversation, and in the row hint, `v` panel and web view |
 | `c` | mark **completed** (prompts for a note) |
 | `x` | **archive** (prompts for a note) |
 | `u` | reactivate (clear completed/archived) |

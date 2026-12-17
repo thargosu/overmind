@@ -173,6 +173,9 @@ The agent still asks before running commands, as its permissions say."
 (defface overmind-blocked '((t :inherit error :weight bold))
   "Face for projects where an agent is waiting on a permission prompt.")
 
+(defface overmind-note '((t :inherit font-lock-doc-face))
+  "Face for your own \"where I left off\" notes.")
+
 (defvar-local overmind--attention-only nil
   "When non-nil, show only projects that need attention.")
 
@@ -296,6 +299,11 @@ scan already running for this buffer is cancelled: the newest wins."
             ((< secs (* 60 86400)) (format "%dd" (/ secs 86400)))
             (t (format "%dmo" (/ secs (* 30 86400))))))))
 
+(defun overmind--ago (time)
+  "\"now\" or \"3d ago\" for TIME, or nil."
+  (when-let* ((age (overmind--age-string time)))
+    (if (equal age "now") age (concat age " ago"))))
+
 (defun overmind--one-line (s)
   "Collapse whitespace in S to a single line, or nil if S is empty."
   (when (and (stringp s) (not (string-empty-p (string-trim s))))
@@ -357,24 +365,46 @@ seconds) and :path (the transcript file, when that is the source)."
           :time (plist-get conv :time)
           :path (plist-get conv :path))))
 
+(defun overmind--resume (p)
+  "Your \"where I left off\" note for project P: (:text :time), or nil."
+  (when-let* ((r (plist-get p :resume))
+              (text (overmind--one-line (plist-get r :text))))
+    (list :text text :time (plist-get r :time))))
+
+(defun overmind--note-current-p (p live)
+  "Non-nil if P's note is newer than its latest conversation activity.
+Once the work moves on, the conversation topic is the better cue."
+  (when-let* ((note (overmind--resume p)))
+    (let ((activity (or (plist-get live :time)
+                        (plist-get (overmind--recorded p) :time))))
+      (or (null activity)
+          (>= (plist-get note :time) (float-time activity))))))
+
 (defun overmind--context-cell (p live done)
   "The Context column for P: age and topic of the latest conversation.
 Prefers the live shell's title and activity time, falling back to the
-newest recorded conversation."
+newest recorded conversation.  Your own note wins while it is newer than
+the conversation; a pending permission or question wins over all."
   (let* ((rec (overmind--recorded p))
          (q (and (eq (plist-get live :state) 'blocked)
                  (overmind--question-summary (car (plist-get live :shells)))))
+         (note (and (not q) (overmind--note-current-p p live)
+                    (overmind--resume p)))
          (title (or q
+                    (and note (concat "✎ " (plist-get note :text)))
                     (overmind--one-line (plist-get live :title))
                     (plist-get rec :topic)))
          (age (overmind--age-string
-               (or (plist-get live :time) (plist-get rec :time)))))
+               (if note
+                   (plist-get note :time)
+                 (or (plist-get live :time) (plist-get rec :time))))))
     (if (not title)
         (propertize "-" 'face 'overmind-done)
       (concat (propertize (format "%4s " (or age "")) 'face 'shadow)
               (propertize (truncate-string-to-width title 80 nil nil "…")
                           'face (cond (q 'overmind-blocked)
                                       (done 'overmind-done)
+                                      (note 'overmind-note)
                                       (t 'default)))))))
 
 (defun overmind--row (p live)
@@ -755,11 +785,7 @@ windows, other windows appear only once half used."
                  (concat (if (plist-get limits :subscription)
                              (format " · %s" (plist-get limits :subscription))
                            "")
-                         (format " · last used %s"
-                                 (let ((age (overmind--age-string last)))
-                                   (cond ((null age) "never")
-                                         ((equal age "now") "now")
-                                         (t (concat age " ago"))))))
+                         (format " · last used %s" (or (overmind--ago last) "never")))
                  'face 'shadow)
                 "\n")
         (overmind--usage-insert-limits limits now)
@@ -1089,6 +1115,13 @@ prompt and the agent's last message from the transcript."
                          (propertize "   RET resume\n" 'face 'shadow)))
                 (rec (propertize "No shell open\n" 'face 'shadow))
                 (t (propertize "No agent conversation recorded\n" 'face 'shadow))))
+         (when-let* ((note (overmind--resume project)))
+           (insert "\n" (propertize "Where you left off: " 'face 'bold)
+                   (propertize (plist-get note :text) 'face 'overmind-note)
+                   (propertize (format "  (✎ %s, N to edit)"
+                                       (overmind--ago (plist-get note :time)))
+                               'face 'shadow)
+                   "\n"))
          (when topic
            (insert "\n" (propertize "Topic: " 'face 'bold) topic
                    (if age (propertize (format "  (%s)" age) 'face 'shadow) "") "\n"))
@@ -1641,6 +1674,11 @@ offers to start one).  With nothing pending, show where you left off."
                        (overmind--one-line
                         (plist-get (plist-get project :llm) :waiting_text))
                        "")))
+          ((overmind--resume project)
+           (let ((note (overmind--resume project)))
+             (concat (propertize (format "✎ %s: " (overmind--ago (plist-get note :time)))
+                                 'face 'shadow)
+                     (propertize (plist-get note :text) 'face 'overmind-note))))
           ((plist-get rec :last)
            (concat (propertize "you last said: " 'face 'shadow)
                    (plist-get rec :last)))))))))
@@ -1705,6 +1743,28 @@ on the current line, and updates as you move."
     (overmind--refresh)
     (message "%s: %s%s" (plist-get p :name) status
              (if (and note (not (string-empty-p note))) (concat " — " note) ""))))
+
+(defun overmind-resume-note (text)
+  "Write where you left off in the project under point (empty clears).
+The note shows in Context while it is newer than the conversation, and
+in the row hint and the v panel."
+  (interactive
+   (let ((p (overmind--current)))
+     (list (read-string (format "Where you left off in %s (empty clears): "
+                                (plist-get p :name))
+                        (plist-get (overmind--resume p) :text)))))
+  (let* ((p (overmind--current))
+         (text (string-trim text)))
+    (with-temp-buffer
+      (unless (eq 0 (call-process overmind-scan-program nil t nil
+                                  "--mark" (plist-get p :realpath)
+                                  "--resume" text))
+        (error "overmind-scan --resume failed: %s" (string-trim (buffer-string)))))
+    ;; The row's plist is the scan's: update it in place, no rescan needed.
+    (plist-put p :resume (unless (string-empty-p text)
+                           (list :text text :time (float-time))))
+    (overmind--render)
+    (message (if (string-empty-p text) "Note cleared" "Noted"))))
 
 (defun overmind-mark-done (note)
   "Mark the project under point completed, with an optional NOTE."
@@ -1774,6 +1834,8 @@ on the current line, and updates as you move."
     (princ "p preset (commit, push, wrap up... see overmind-presets) to the\n")
     (princ "  project's agent; a busy agent gets it after its turn.  C-u p sends\n")
     (princ "  it to several projects (those with uncommitted/unpushed work proposed)\n")
+    (princ "N note where you left off (shown as ✎ in Context while newer than\n")
+    (princ "  the conversation, and in the row hint and v panel)\n")
     (princ "c mark the project completed (optional note): it stops asking for\n")
     (princ "  attention, is hidden, and shows as DONE with A.  x archive likewise.\n")
     (princ "  u makes it active again.\n")
@@ -1877,6 +1939,7 @@ Runs asynchronously; the dashboard refreshes when it finishes."
   (define-key map (kbd "r")   #'overmind-reply)
   (define-key map (kbd "s")   #'overmind-task)
   (define-key map (kbd "p")   #'overmind-preset)
+  (define-key map (kbd "N")   #'overmind-resume-note)
   (define-key map (kbd "TAB") #'overmind-next-question)
   (define-key map (kbd "f")   #'overmind-toggle-follow)
   (define-key map (kbd "T")   #'overmind-transcript)

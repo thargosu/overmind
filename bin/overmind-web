@@ -128,7 +128,10 @@ function card(p){
   // agent said if it is waiting on you.
   const c=p.conversation;
   let llm="";
-  if(c){
+  const r=p.resume;
+  if(r && r.text && (!c || r.time>=c.time)){
+    llm='<div class="llm">'+esc(ageStr(r.time))+' · ✎ <i>'+esc(r.text.slice(0,180))+'</i></div>';
+  } else if(c){
     llm='<div class="llm">'+esc(ageStr(c.time))+' · “'+esc((c.topic||"").slice(0,140))+'”'
       +(l.waiting && l.waiting_text
           ? '<br>⏳ <span class="q">'+esc(l.waiting_text.slice(0,180))+'</span>' : '')
