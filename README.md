@@ -307,6 +307,20 @@ you can launch your LLM manually). Point it at whatever you use:
       (lambda (project) (agent-shell)))   ; default-directory is already set
 ```
 
+## Development
+
+```sh
+make test          # byte-compile (warnings are errors) + Python + ERT tests
+make test-python   # bin/overmind-scan: parsers, caches, usage, state, git
+make test-elisp    # overmind.el, with agent-shell stubbed out
+```
+
+The tests run in temporary directories and never touch your real caches,
+state or agent logs. The Emacs tests replace agent-shell's functions with
+recording stubs, so they also pin down which agent-shell internals overmind
+relies on (its state alist, `agent-shell--send-permission-response`,
+`agent-shell--start`): when an agent-shell update breaks one, a test says so.
+
 ## License
 
 GPL-3.0-or-later; see [LICENSE](LICENSE).

@@ -732,7 +732,7 @@ windows, other windows appear only once half used."
         (blocks "▁▂▃▄▅▆▇█"))
     (mapconcat (lambda (v)
                  (if (<= v 0) (propertize "·" 'face 'shadow)
-                   (string (aref blocks (min 7 (floor (* 8 (/ v top))))))))
+                   (string (aref blocks (min 7 (floor (* 8 (/ v (float top)))))))))
                values "")))
 
 (defun overmind--usage-value (row)
