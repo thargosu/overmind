@@ -56,7 +56,9 @@ never descends *into* a repo looking for more.
 For each repo:
 
 - **Git health** — branch, uncommitted + untracked counts, ahead/behind
-  upstream, stash count, last commit (hash, author, subject, time).
+  upstream, stash count, last commit (hash, author, subject, time). A repo
+  with no git remote shows `local` in the `↑↓` column (a "no remote" badge
+  on the web): it exists only on this machine.
 - **Idle time** — days since the most recent of {last commit, last LLM
   activity}, bucketed fresh (<7d) / warm (<30d) / stale (≥30d).
 - **LLM tasks** — resolved from Claude Code's session store

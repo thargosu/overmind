@@ -1157,7 +1157,7 @@ def render_text(doc, show_all=False):
             p["name"][:24],
             g["branch"][:16],
             dirty,
-            ab or "-",
+            ab or ("-" if g.get("remote") else "local"),
             human_idle(p["idle_days"]),
             status,
             conversation_text(p),
@@ -1172,7 +1172,7 @@ def render_text(doc, show_all=False):
         print(fmt.format(*r))
     if hidden:
         print(f"\n({hidden} completed/archived hidden — use --all to show)")
-    print("\nDIRTY mod+untracked?   ↑↓ ahead/behind upstream   LAST CONVERSATION age + "
+    print("\nDIRTY mod+untracked?   ↑↓ ahead/behind upstream (local = no remote)   LAST CONVERSATION age + "
           "topic of the newest agent conversation (⏳ = agent waiting for your reply)")
     print("STATUS reply=agent waiting, uncommitted, unpushed, stash, stale; "
           "or DONE/ARCHIVED; ok=clean")

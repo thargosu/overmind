@@ -248,3 +248,18 @@ whose agent-shell status is STATE (a symbol), cwd DIR.  The variable
           (should-error (overmind-add-root (expand-file-name "nope" home))
                         :type 'user-error))
       (delete-directory home t))))
+
+(ert-deftest overmind-test-local-repo-without-remote ()
+  "A repo with no remote shows `local' in the ahead/behind column."
+  (let* ((git (list :branch "main" :dirty 0 :untracked 0 :ahead 0 :behind 0
+                    :stash 0 :remote nil))
+         (p (list :name "solo" :realpath "/tmp/solo" :path "/tmp/solo"
+                  :status "active" :staleness "fresh" :idle_days 0
+                  :attention nil :git git))
+         (cell (lambda (p) (aref (cadr (overmind--row p nil)) 4))))
+    (should (equal (substring-no-properties (funcall cell p)) "local"))
+    (should (get-text-property 0 'help-echo (funcall cell p)))
+    (plist-put git :remote "origin")
+    (should (equal (substring-no-properties (funcall cell p)) "-"))
+    (plist-put git :ahead 2)
+    (should (equal (substring-no-properties (funcall cell p)) "↑2"))))
