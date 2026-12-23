@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Regenerate the README screenshots from placeholder projects.
+#
+# Builds a throwaway HOME (make-home.py), then captures the Emacs dashboard
+# (emacs-shot.el, needs a graphical display) and the phone web view
+# (headless Chromium) into docs/.  Your real projects, sessions, state and
+# caches are never read: everything runs with HOME pointing at the demo.
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/../.." && pwd)
+out="$repo/docs"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+home="$tmp/home"
+
+python3 "$here/make-home.py" "$home"
+
+shoot() {  # PNG GEOMETRY [PROJECT-TO-FOLLOW]
+    HOME="$home" OVERMIND_SRC="$repo" OVERMIND_SHOT="$1" \
+        OVERMIND_SHOT_FOLLOW="${3:-}" \
+        timeout 60 emacs -Q --geometry "$2" -l "$here/emacs-shot.el"
+}
+shoot "$out/emacs-dashboard.png" 150x16
+shoot "$out/emacs-permission.png" 150x24 trail-maps
+
+HOME="$home" "$repo/bin/overmind-web" export --out "$tmp/web.html" >/dev/null
+chromium --headless=new --disable-gpu --hide-scrollbars \
+         --force-device-scale-factor=2 --window-size=400,860 \
+         --screenshot="$out/web-phone.png" "file://$tmp/web.html" 2>/dev/null
+
+ls -l "$out"/*.png
