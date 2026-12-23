@@ -2076,7 +2076,9 @@ Runs asynchronously; the dashboard refreshes when it finishes."
   (setq-local mode-line-format
               '("%e " mode-line-buffer-identification
                 "  " (:eval overmind--summary)
-                (:eval (when-let* ((u (overmind--usage-mode-line))) (concat "   " u)))
+                ;; A "%" in an :eval result is a mode-line %-construct: escape it.
+                (:eval (when-let* ((u (overmind--usage-mode-line)))
+                         (concat "   " (replace-regexp-in-string "%" "%%" u t t))))
                 "   " (:propertize "?:legend RET:agent v:question TAB:next y/!:allow r:reply s:task a:preset"
                                    face shadow)))
   (tabulated-list-init-header))
